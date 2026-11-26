@@ -3,6 +3,7 @@
 //! with the frame-rate line. `VICTORY_COPY_MODE=plain` copies without the
 //! mapped-page guard, `none` skips the copies (both for timing only).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -218,22 +219,52 @@ static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
     let us = (ms * 1e3) as u64;
+    // Parse before locking: other writers need not wait for key construction.
+    let key = command_key(op);
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
-    e.0 += 1;
-    e.1 += us;
-    e.2 = e.2.max(us);
+    accumulate_command(by.get_or_insert_with(HashMap::new), key, us);
+}
+
+fn accumulate_command(map: &mut HashMap<String, (u64, u64, u64)>, key: Cow<'_, str>, us: u64) {
+    if let Some(e) = map.get_mut(key.as_ref()) {
+        e.0 += 1;
+        e.1 += us;
+        e.2 = e.2.max(us);
+    } else {
+        map.insert(key.into_owned(), (1, us, us));
+    }
 }
 
 /// What a command's note is summed under: its pipeline (`[compute ...]`,
 /// `[mesh ..., pixel ...]`) with the command's first word, or without a
-/// pipeline its first two words.
-fn command_key(op: &str) -> String {
+/// pipeline its first two words. Borrow contiguous keys directly.
+fn command_key(op: &str) -> Cow<'_, str> {
     let head = op.split(" | ").next().unwrap_or(op);
     let word = head.split(' ').next().unwrap_or("");
     match (head.find('['), head.find(']')) {
-        (Some(a), Some(b)) if a < b => format!("{word} {}", &head[a..=b]),
-        _ => head.split(' ').take(2).collect::<Vec<_>>().join(" "),
+        (Some(a), Some(b)) if a < b => {
+            if a == word.len() + 1 {
+                Cow::Borrowed(&head[..=b])
+            } else {
+                Cow::Owned(format!("{word} {}", &head[a..=b]))
+            }
+        }
+        _ => {
+            let end = head.find(' ').and_then(|first| {
+                head[first + 1..].find(' ').map(|second| first + 1 + second)
+            }).unwrap_or(head.len());
+            Cow::Borrowed(&head[..end])
+        }
+    }
+}
+
+/// Update a wait's aggregates without cloning the name on a cache hit.
+fn accumulate_wait(map: &mut HashMap<String, (u64, u64)>, text: &str, us: u64) {
+    if let Some(e) = map.get_mut(text) {
+        e.0 += 1;
+        e.1 += us;
+    } else {
+        map.insert(text.to_owned(), (1, us));
     }
 }
 
@@ -254,9 +285,7 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
     let text = what();
     {
         let mut by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let e = by.get_or_insert_with(HashMap::new).entry(text.clone()).or_insert((0, 0));
-        e.0 += 1;
-        e.1 += us;
+        accumulate_wait(by.get_or_insert_with(HashMap::new), &text, us);
     }
     let mut longest = LONGEST.lock().unwrap_or_else(|e| e.into_inner());
     if us > longest.0 {
@@ -431,11 +460,97 @@ static HEAP: Counting = Counting;
 
 #[cfg(test)]
 mod command_tests {
+    use super::{accumulate_command, accumulate_wait, command_key};
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+
+    fn reference_key(op: &str) -> String {
+        let head = op.split(" | ").next().unwrap_or(op);
+        let word = head.split(' ').next().unwrap_or("");
+        match (head.find('['), head.find(']')) {
+            (Some(a), Some(b)) if a < b => format!("{word} {}", &head[a..=b]),
+            _ => head.split(' ').take(2).collect::<Vec<_>>().join(" "),
+        }
+    }
+
+    #[test]
+    fn borrowed_keys_match_original_parser() {
+        for first in ["", "copy", "α", "[", "x]", "x[y]"] {
+            for second in ["", "upload", "[a]", "[", "]", "日本語"] {
+                for tail in ["", " ", " [pipe]", " | ignored [x]", "  tail"] {
+                    let op = format!("{first} {second}{tail}");
+                    assert_eq!(command_key(&op).as_ref(), reference_key(&op), "{op:?}");
+                }
+            }
+        }
+        for op in ["", "copy", "copy upload more", "copy  more", "copy [pipe] | note"] {
+            assert!(matches!(command_key(op), Cow::Borrowed(_)), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn aggregation_preserves_count_total_and_max() {
+        let mut commands = HashMap::new();
+        let mut waits = HashMap::new();
+        for (op, us) in [("copy upload A", 3), ("copy upload B", 7), ("draw 3 [p]", 9), ("draw 4 [p]", 2)] {
+            let key = command_key(op);
+            accumulate_wait(&mut waits, key.as_ref(), us);
+            accumulate_command(&mut commands, key, us);
+        }
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands["copy upload"], (2, 10, 7));
+        assert_eq!(commands["draw [p]"], (2, 11, 9));
+        assert_eq!(waits["copy upload"], (2, 10));
+        assert_eq!(waits["draw [p]"], (2, 11));
+    }
+
+    #[test]
+    #[ignore = "synthetic CPU benchmark; run in release mode"]
+    fn benchmark_diagnostic_key_aggregation() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const NOTES: [&str; 4] = ["copy upload A", "copy upload B", "draw 3 [p]", "draw 4 [p]"];
+        const N: usize = 250_000;
+        let mut reference = Vec::new();
+        let mut optimized = Vec::new();
+        let run = |fast: bool| {
+            let mut map = HashMap::<String, (u64, u64, u64)>::new();
+            let start = Instant::now();
+            for i in 0..N {
+                let note = black_box(NOTES[i % NOTES.len()]);
+                let us = (i % 17) as u64;
+                if fast {
+                    accumulate_command(&mut map, command_key(note), us);
+                } else {
+                    let e = map.entry(reference_key(note)).or_insert((0, 0, 0));
+                    e.0 += 1;
+                    e.1 += us;
+                    e.2 = e.2.max(us);
+                }
+            }
+            (start.elapsed(), map)
+        };
+        for i in 0..8 {
+            let ((a, old), (b, new)) = if i % 2 == 0 {
+                (run(false), run(true))
+            } else {
+                let new = run(true);
+                (run(false), new)
+            };
+            assert_eq!(old, new);
+            reference.push(a);
+            optimized.push(b);
+        }
+        reference.sort_unstable();
+        optimized.sort_unstable();
+        let median = |samples: &[std::time::Duration]| (samples[3].as_secs_f64() + samples[4].as_secs_f64()) * 500.0;
+        println!("reference median {:.3} ms; optimized median {:.3} ms; identical aggregates", median(&reference), median(&optimized));
+    }
+
     /// Commands are summed by pipeline and first word; those without a
     /// pipeline by their first two words.
     #[test]
     fn commands_are_named_by_their_pipeline() {
-        use super::command_key;
         assert_eq!(
             command_key("dispatch 182x1x1 [compute 24f989b98dcb03f0] | 24f989b98dcb03f0: u4=0xa6b080 [heap 341380: x]"),
             "dispatch [compute 24f989b98dcb03f0]"
