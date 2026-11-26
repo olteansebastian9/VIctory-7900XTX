@@ -1288,26 +1288,66 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// Optional strict cap on idle snapshot capacity. Unset preserves the
+/// fork's existing 512 MiB soft limit, including one oversize buffer.
+fn snapshot_pool_limit() -> Option<usize> {
+    static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mib| mib.saturating_mul(1 << 20))
+    })
+}
+
+/// Number of buffers to retain, largest first. No overflow can bypass the
+/// strict cap. With no explicit limit the previous soft policy is retained.
+fn snapshot_keep_count(sizes: impl Iterator<Item = usize>, count: usize, limit: Option<usize>) -> usize {
+    let cap = limit.unwrap_or(512 << 20);
+    let (mut kept, mut total) = (0, 0usize);
+    for size in sizes.take(count) {
+        if (limit.is_some() || kept > 0) && (total > cap || size > cap.saturating_sub(total)) {
+            break;
+        }
+        total = total.saturating_add(size);
+        kept += 1;
+    }
+    kept
+}
+
+/// Returns a snapshot buffer to the pool. The optional strict cap applies
+/// only to idle buffers, never to snapshots still needed by a flight.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    let limit = snapshot_pool_limit();
+    if limit.is_some_and(|cap| cap == 0 || v.capacity() > cap) {
+        return; // no lock or eviction of smaller reusable buffers
+    }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
-            break;
-        }
-        kept += 1;
-    }
+    let kept = snapshot_keep_count(pool.iter().map(Vec::capacity), snapshots_kept(), limit);
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
     drop(pool);
     drop(gone);
+}
+
+#[cfg(test)]
+mod snapshot_budget_tests {
+    use super::snapshot_keep_count;
+
+    #[test]
+    fn snapshot_budget_preserves_soft_default_and_caps_strict_mode() {
+        let mib = 1usize << 20;
+        let count = |sizes: &[usize], n, cap| snapshot_keep_count(sizes.iter().copied(), n, cap);
+        assert_eq!(count(&[700*mib, 16*mib], 10, None), 1);
+        assert_eq!(count(&[700*mib, 16*mib], 10, Some(512*mib)), 0);
+        assert_eq!(count(&[128*mib, 64*mib, 64*mib, 1*mib], 10, Some(256*mib)), 3);
+        assert_eq!(count(&[128*mib, 64*mib], 1, Some(256*mib)), 1);
+        assert_eq!(count(&[1], 10, Some(0)), 0);
+        assert_eq!(count(&[usize::MAX, 1], 10, Some(usize::MAX)), 1);
+        assert_eq!(count(&[1], 0, None), 0);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;

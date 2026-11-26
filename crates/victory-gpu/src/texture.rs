@@ -427,16 +427,58 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Calls `f` with `size` bytes of this thread's read buffer (their
-/// contents are whatever the last texture left).
-fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-    READ.with(|read| {
-        let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
-        }
-        f(&mut read[..size])
+/// Maximum retained capacity of the per-thread texture read scratch, not
+/// a limit on the size of a texture. Unset leaves the original policy.
+fn read_scratch_limit() -> Option<usize> {
+    static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_READ_POOL_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mib| mib.saturating_mul(1 << 20))
     })
+}
+
+fn use_read_scratch<R>(read: &mut Vec<u8>, size: usize, limit: Option<usize>, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    if read.len() < size {
+        read.resize(size, 0);
+    }
+    let out = f(&mut read[..size]);
+    if limit.is_some_and(|cap| read.capacity() > cap) {
+        *read = Vec::new();
+    }
+    out
+}
+
+/// Calls `f` with `size` bytes of this thread's read buffer (their
+/// contents are unspecified). Oversize scratch is discarded after use,
+/// not while a read or detile is in progress.
+fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    READ.with(|read| use_read_scratch(&mut read.borrow_mut(), size, read_scratch_limit(), f))
+}
+
+#[cfg(test)]
+mod read_scratch_tests {
+    use super::use_read_scratch;
+
+    #[test]
+    fn scratch_limit_releases_only_after_the_read() {
+        let mut read = Vec::with_capacity(64);
+        assert_eq!(use_read_scratch(&mut read, 32, Some(64), |bytes| {
+            bytes.fill(7);
+            bytes.iter().map(|&b| usize::from(b)).sum::<usize>()
+        }), 224);
+        assert!(read.capacity() >= 32);
+        assert_eq!(use_read_scratch(&mut read, 128, Some(64), |bytes| {
+            bytes.fill(9);
+            bytes.len()
+        }), 128);
+        assert_eq!(read.capacity(), 0);
+        use_read_scratch(&mut read, 256, None, |_| ());
+        assert!(read.capacity() >= 256);
+        use_read_scratch(&mut read, 16, Some(0), |_| ());
+        assert_eq!(read.capacity(), 0);
+    }
 }
 
 /// Whether a texture all of whose memory is mapped is read through the

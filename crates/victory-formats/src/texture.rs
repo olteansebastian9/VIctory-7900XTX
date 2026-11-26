@@ -708,6 +708,17 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
+        // Packed linear rows are contiguous within each depth slice. Keep
+        // both slice strides: other mips and caller padding can lie between
+        // slices. The existing length and pitch checks above still apply.
+        if linear && row_pitch == bytes && m.pitch as usize * n == bytes {
+            for z in 0..depth {
+                let (slice, _) = self.split(first + z);
+                let base = u64::from(slice) * self.slice_size + m.offset;
+                copy_run::<DETILE>(src, dst, base as usize, z as usize * depth_pitch, slice_bytes);
+            }
+            return Ok(());
+        }
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
         let mut runs = Vec::new();
@@ -1383,6 +1394,51 @@ mod tests {
     }
 
     #[test]
+    fn packed_linear_copies_keep_mips_and_slice_padding_intact() {
+        for dimension in [Dimension::Tex2d, Dimension::Tex3d] {
+            let l = Layout::new(&Desc {
+                dimension,
+                depth: 3,
+                ..desc(128, 5, 2, 4, Swizzle::LINEAR)
+            })
+            .unwrap();
+            for mip in 0..2 {
+                let m = l.mips[mip as usize];
+                let row = m.width as usize * 4;
+                assert_eq!(row, m.pitch as usize * 4);
+                let active = row * m.height as usize;
+                let plane = active + 19;
+                let slice = if dimension == Dimension::Tex2d { 1 } else { 0 };
+                let len = (m.depth as usize - 1) * plane + active;
+                let source: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                let mut tiled = vec![0xcc; l.size as usize];
+                let mut expected = tiled.clone();
+                for z in 0..m.depth {
+                    let start = z as usize * plane;
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let at = l.offset(mip, x, y, slice + z).unwrap() as usize;
+                            let from = start + y as usize * row + x as usize * 4;
+                            expected[at..at + 4].copy_from_slice(&source[from..from + 4]);
+                        }
+                    }
+                }
+                l.tile(&mut tiled, mip, slice, &source, row, plane).unwrap();
+                assert_eq!(tiled, expected);
+                let mut back = vec![0xcc; len];
+                l.detile(&tiled, mip, slice, &mut back, row, plane).unwrap();
+                for z in 0..m.depth as usize {
+                    let start = z * plane;
+                    assert_eq!(back[start..start + active], source[start..start + active]);
+                    if z + 1 < m.depth as usize {
+                        assert!(back[start + active..start + plane].iter().all(|&b| b == 0xcc));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn texture_copies_reject_overflowing_pitches() {
         let layout = Layout::new(&desc(4, 2, 1, 4, Swizzle::LINEAR)).unwrap();
         let mut tiled = vec![0; layout.size as usize];
@@ -1510,4 +1566,165 @@ mod tests {
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
     }
+}
+
+// Game-free validation of the old branch's subresource selection against
+// this fork's converter. Deliberately not used by live asynchronous uploads.
+#[cfg(test)]
+mod rdna2_partial_tests {
+    use super::*;
+
+    /// Selection in D3D12 subresource order (array slice, then mip).
+    #[derive(Debug, PartialEq, Eq)]
+    enum Refresh {
+        All,
+        Some(Vec<usize>),
+    }
+
+    impl Refresh {
+        fn includes(&self, i: usize) -> bool {
+            match self {
+                Self::All => true,
+                Self::Some(indices) => indices.binary_search(&i).is_ok(),
+            }
+        }
+    }
+
+    /// Dirty title byte ranges are half-open, relative to the texture base.
+    /// For 1D/2D layouts each non-tail mip has its own padded allocation;
+    /// every mip sharing a tail block is conservatively refreshed together.
+    /// Volumes and mismatched host layouts keep the original full refresh.
+    fn dirty_subresources(
+        layout: &Layout,
+        count: usize,
+        mips: u32,
+        ranges: &[(usize, usize)],
+    ) -> Refresh {
+        if layout.desc.dimension == Dimension::Tex3d || !layout.addressable()
+            || layout.desc.samples != 1 || mips == 0 || layout.mips.len() != mips as usize
+            || count != layout.slices as usize * mips as usize
+        {
+            return Refresh::All;
+        }
+        let mut indices = Vec::new();
+        for i in 0..count {
+            let mip = &layout.mips[i % mips as usize];
+            let base = (i / mips as usize) as u64 * layout.slice_size;
+            let begin = base + mip.offset;
+            let bytes = if mip.tail.is_some() {
+                layout.alignment
+            } else {
+                u64::from(mip.pitch) * u64::from(mip.rows) * u64::from(layout.desc.element_bytes)
+            };
+            let end = begin + bytes;
+            if end > base + layout.slice_size || end > layout.size {
+                return Refresh::All;
+            }
+            if ranges.iter().any(|&(a, b)| (a as u64) < end && begin < b as u64) {
+                indices.push(i);
+            }
+        }
+        // Even a padding-only write retains the old full-copy behavior.
+        if indices.is_empty() || indices.len() == count {
+            Refresh::All
+        } else {
+            Refresh::Some(indices)
+        }
+    }
+
+    fn test_layout(swizzle: Swizzle) -> Layout {
+        Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 512, height: 256, depth: 3,
+            mips: 6, element_bytes: 4, block: 1, samples: 1, swizzle,
+        }).unwrap()
+    }
+
+    // Detile into separate, tightly packed host mip buffers. This checks
+    // the selection independently of the fork's live staging path.
+    fn detile_selected(layout: &Layout, tiled: &[u8],
+        output: &mut [Vec<u8>], selection: &Refresh) {
+        let mips = layout.mips.len();
+        for (i, bytes) in output.iter_mut().enumerate() {
+            if selection.includes(i) {
+                let mip = &layout.mips[i % mips];
+                let pitch = mip.width as usize * layout.desc.element_bytes as usize;
+                layout.detile(tiled, (i % mips) as u32, (i / mips) as u32,
+                    bytes, pitch, pitch * mip.height as usize).unwrap();
+            }
+        }
+    }
+
+    fn test_output(layout: &Layout) -> Vec<Vec<u8>> {
+        (0..layout.slices).flat_map(|_| layout.mips.iter().map(|m|
+            vec![0; m.width as usize * m.height as usize * layout.desc.element_bytes as usize]
+        )).collect()
+    }
+
+    #[test]
+    fn dirty_subresources_match_full_detile() {
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_D, Swizzle::SW_64KB_D] {
+            let layout = test_layout(swizzle);
+            let mut tiled = vec![19; layout.size as usize];
+            let mut partial = test_output(&layout);
+            detile_selected(&layout, &tiled, &mut partial, &Refresh::All);
+            let mips = layout.desc.mips;
+            let count = partial.len();
+            // One byte at the first element of each mip/slice, including
+            // shared tail blocks; plus dirty runs straddling mip boundaries.
+            for slice in 0..layout.slices {
+                for mip in 0..mips {
+                    let at = layout.offset(mip, 0, 0, slice).unwrap() as usize;
+                    let from = at.saturating_sub(3);
+                    let to = (at + 7).min(tiled.len());
+                    for b in &mut tiled[from..to] { *b = b.wrapping_add(1); }
+                    let selection = dirty_subresources(&layout, count, mips, &[(from, to)]);
+                    assert!(selection.includes((slice * mips + mip) as usize));
+                    detile_selected(&layout, &tiled, &mut partial, &selection);
+                    let mut reference = test_output(&layout);
+                    detile_selected(&layout, &tiled, &mut reference, &Refresh::All);
+                    assert_eq!(partial, reference, "{swizzle:?} slice {slice} mip {mip}");
+                }
+            }
+            assert_eq!(dirty_subresources(&layout, count + 1, mips, &[(0, 1)]), Refresh::All);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_partial_texture_detile() {
+        let layout = test_layout(Swizzle::SW_64KB_D);
+        let mut tiled = vec![19; layout.size as usize];
+        let mut output = test_output(&layout);
+        let count = output.len();
+        let mips = layout.desc.mips;
+        let start = layout.offset(0, 0, 0, 1).unwrap() as usize;
+        let end = (start + (64 << 10)).min(tiled.len());
+        let selected = dirty_subresources(&layout, count, mips, &[(start, end)]);
+        let selected_count = (0..count).filter(|&i| selected.includes(i)).count();
+        assert!(selected_count < count);
+        detile_selected(&layout, &tiled, &mut output, &Refresh::All);
+        for sparse in [false, true] {
+            let mut samples = [0.0; 7];
+            for sample in &mut samples {
+                let begin = std::time::Instant::now();
+                for i in 0..64 {
+                    tiled[start..end].fill(i as u8);
+                    let selection = if sparse {
+                        dirty_subresources(&layout, count, mips, &[(start, end)])
+                    } else { Refresh::All };
+                    detile_selected(&layout, &tiled, &mut output, &selection);
+                    std::hint::black_box(&output);
+                }
+                *sample = begin.elapsed().as_secs_f64() * 1e6 / 64.0;
+            }
+            samples.sort_by(f64::total_cmp);
+            let mut reference = test_output(&layout);
+            detile_selected(&layout, &tiled, &mut reference, &Refresh::All);
+            assert_eq!(output, reference);
+            println!("{}: {:.2} us/refresh (median), {} of {count} subresources",
+                if sparse { "partial" } else { "full" }, samples[3],
+                if sparse { selected_count } else { count });
+        }
+    }
+
 }
