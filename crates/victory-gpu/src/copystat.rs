@@ -1258,6 +1258,125 @@ fn page_faults() -> u64 {
     u64::from(c.PageFaultCount)
 }
 
+/// Retain only the highest-scoring rows in the same order as a stable
+/// descending sort followed by truncation. Scores must be pure and cheap.
+fn retain_top_rows<T>(rows: &mut Vec<T>, limit: usize, score: impl Fn(&T) -> u64) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    if limit == 0 {
+        rows.clear();
+        return;
+    }
+    if rows.len() > limit.saturating_mul(4) {
+        // Find the cutoff with a min-heap containing at most `limit` scores.
+        let mut best = BinaryHeap::with_capacity(limit);
+        for row in rows.iter() {
+            let value = score(row);
+            if best.len() < limit {
+                best.push(Reverse(value));
+            } else if let Some(mut smallest) = best.peek_mut() {
+                if value > smallest.0 {
+                    *smallest = Reverse(value);
+                }
+            }
+        }
+        let cutoff = best.peek().expect("nonempty top scores").0;
+        let mut ties = limit - best.iter().filter(|v| v.0 > cutoff).count();
+        // Retain visits rows in input order, preserving the stable tie rule.
+        rows.retain(|row| {
+            let value = score(row);
+            if value > cutoff {
+                true
+            } else if value == cutoff && ties > 0 {
+                ties -= 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    rows.sort_by_key(|row| Reverse(score(row)));
+    rows.truncate(limit);
+}
+
+#[cfg(test)]
+mod report_rank_tests {
+    use super::retain_top_rows;
+    use std::cmp::Reverse;
+
+    #[test]
+    fn top_rows_match_full_stable_sort() {
+        for len in [0usize, 1, 5, 16, 64, 257, 4096] {
+            for pattern in 0..5 {
+                let rows: Vec<_> = (0..len).map(|i| {
+                    let value = match pattern {
+                        0 => 0,
+                        1 => i as u64,
+                        2 => (len - i) as u64,
+                        3 => (i % 5) as u64,
+                        _ => (i as u64).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17),
+                    };
+                    (i, value)
+                }).collect();
+                for limit in [0, 1, 4, 6, 8, 10, 12, 20, len, len + 1] {
+                    let mut expected = rows.clone();
+                    expected.sort_by_key(|r| Reverse(r.1));
+                    expected.truncate(limit);
+                    let mut actual = rows.clone();
+                    retain_top_rows(&mut actual, limit, |r| r.1);
+                    assert_eq!(actual, expected, "len={len}, limit={limit}, pattern={pattern}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic CPU benchmark; run in release mode"]
+    fn benchmark_diagnostic_report_ranking() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        let median = |v: &mut Vec<Duration>| {
+            v.sort_unstable();
+            (v[3].as_secs_f64() + v[4].as_secs_f64()) * 500.0
+        };
+        for len in [256usize, 4096, 65536] {
+            let rows: Vec<_> = (0..len).map(|i| {
+                let x = (i as u64).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17);
+                (i, x % 4096, x, i as u64)
+            }).collect();
+            let mut old_times = Vec::new();
+            let mut new_times = Vec::new();
+            for round in 0..8 {
+                let mut old = rows.clone();
+                let mut new = rows.clone();
+                let mut run_old = || {
+                    let start = Instant::now();
+                    old.sort_by_key(|r| Reverse(r.1));
+                    old.truncate(12);
+                    black_box(&old);
+                    start.elapsed()
+                };
+                let mut run_new = || {
+                    let start = Instant::now();
+                    retain_top_rows(&mut new, 12, |r| r.1);
+                    black_box(&new);
+                    start.elapsed()
+                };
+                let (a, b) = if round % 2 == 0 {
+                    (run_old(), run_new())
+                } else {
+                    let b = run_new();
+                    (run_old(), b)
+                };
+                assert_eq!(old, new);
+                old_times.push(a);
+                new_times.push(b);
+            }
+            println!("rows={len}: full sort median {:.3} ms; top-12 median {:.3} ms; identical rows", median(&mut old_times), median(&mut new_times));
+        }
+    }
+}
+
 /// Logs the counters per frame, and the ranges that took most bytes. The
 /// counters run from line to line, so they are divided by the frames
 /// presented since the last line, not by `frames` (the frames of the last
@@ -1387,13 +1506,14 @@ pub(crate) fn log(frames: f64) {
     // What is copied whole, largest first: memory nobody tells us about.
     let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut whole: Vec<_> = whole.into_iter().flatten().collect();
-    whole.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
+    let whole_count = whole.len();
+    retain_top_rows(&mut whole, 6, |&((_, len), (n, _))| len as u64 * n);
     tracing::info!(
         "  copied whole (memory not watched): {:.1} ms per frame in {} ranges; the largest follow",
         ms(c[C::WholeUs as usize]),
-        whole.len()
+        whole_count
     );
-    for ((src, len), (n, us)) in whole.into_iter().take(6) {
+    for ((src, len), (n, us)) in whole {
         tracing::info!(
             "  copied whole from {src:#x}+{len:#x}: {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
             n as f64 / frames,
@@ -1425,8 +1545,8 @@ pub(crate) fn log(frames: f64) {
     );
     let by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
-    by.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
-    for (what, (n, us)) in by.into_iter().take(12) {
+    retain_top_rows(&mut by, 12, |&(_, (_, us))| us);
+    for (what, (n, us)) in by {
         tracing::info!(
             "  the card's time by what ran: {:.1} ms a frame in {:.1} submissions a frame: {}",
             us as f64 / 1e3 / frames,
@@ -1482,9 +1602,10 @@ pub(crate) fn log(frames: f64) {
     // it shaders had written.
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut compared: Vec<_> = compared.into_iter().flatten().collect();
-    compared.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
-    tracing::info!("  compared after submissions: {} ranges; the largest follow", compared.len());
-    for ((src, len), (n, written)) in compared.into_iter().take(8) {
+    let compared_count = compared.len();
+    retain_top_rows(&mut compared, 8, |&((_, len), (n, _))| len as u64 * n);
+    tracing::info!("  compared after submissions: {} ranges; the largest follow", compared_count);
+    for ((src, len), (n, written)) in compared {
         tracing::info!(
             "  compared {src:#x}+{len:#x}: {:.1}x/frame, {:.2} MB/frame, {:.3} MB/frame of it written back",
             n as f64 / frames,
@@ -1523,14 +1644,14 @@ pub(crate) fn log(frames: f64) {
     crate::watch::alone_line(frames);
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
-    ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
+    retain_top_rows(&mut ranges, 10, |&(_, (_, bytes, _, _))| bytes);
     // The kind of memory of each range, asked once per address: a question
     // walks the page tables to the end of the pages alike, up to 10 ms in
     // the title's heaps, and holds the memory map meanwhile (run lane2-0:
     // 10 ms on the submitting thread, when this ran there). A line may name
     // the kind an address had when first seen.
     static KINDS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
-    for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
+    for ((src, len), (n, bytes, us, _)) in ranges {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         let known = KINDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&src).copied();
         let kind = known.unwrap_or_else(|| {
