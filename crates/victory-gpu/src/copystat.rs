@@ -408,6 +408,27 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
+/// Remove the old address before an allocator can release it for reuse.
+/// If realloc fails, its original allocation remains live and must be
+/// registered again. The fixed-size registry is best-effort, as before.
+/// Neither callback may allocate in the global allocator implementation.
+fn track_reallocation(
+    at: *mut u8,
+    old_size: usize,
+    new_size: usize,
+    mut track: impl FnMut(*mut u8, usize, bool),
+    reallocate: impl FnOnce() -> *mut u8,
+) -> *mut u8 {
+    track(at, old_size, false);
+    let moved = reallocate();
+    if moved.is_null() {
+        track(at, old_size, true);
+    } else {
+        track(moved, new_size, true);
+    }
+    moved
+}
+
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
 struct Counting;
@@ -443,13 +464,13 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
-        // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let moved = track_reallocation(at, layout.size(), size, big, || {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { std::alloc::System.realloc(at, layout, size) }
+        });
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
-            big(at, layout.size(), false);
-            big(moved, size, true);
         }
         moved
     }
@@ -568,6 +589,66 @@ mod command_tests {
 mod own_tests {
     use super::{block_class, owned};
     use std::sync::atomic::Ordering::Relaxed;
+
+    // These tests use a private mock registry so that concurrent unit tests
+    // and the process-wide allocator cannot interfere with the assertions.
+    #[test]
+    fn realloc_preserves_an_address_reused_by_another_allocation() {
+        use std::{cell::RefCell, collections::HashMap};
+        let old = 0x1000usize as *mut u8;
+        let new = 0x2000usize as *mut u8;
+        let records = RefCell::new(HashMap::from([(old, 48usize)]));
+        let moved = super::track_reallocation(old, 48, 64, |at, size, made| {
+            if made {
+                records.borrow_mut().insert(at, size);
+            } else {
+                records.borrow_mut().remove(&at);
+            }
+        }, || {
+            // Model the original address becoming available before the
+            // allocator call returns, then being reused by another thread.
+            assert!(!records.borrow().contains_key(&old));
+            records.borrow_mut().insert(old, 96);
+            new
+        });
+        assert_eq!(moved, new);
+        assert_eq!(*records.borrow(), HashMap::from([(old, 96), (new, 64)]));
+    }
+
+    #[test]
+    fn failed_realloc_restores_the_original_record() {
+        use std::{cell::RefCell, collections::HashMap};
+        let old = 0x1000usize as *mut u8;
+        let records = RefCell::new(HashMap::from([(old, 48usize)]));
+        let moved = super::track_reallocation(old, 48, 64, |at, size, made| {
+            if made {
+                records.borrow_mut().insert(at, size);
+            } else {
+                records.borrow_mut().remove(&at);
+            }
+        }, || {
+            assert!(!records.borrow().contains_key(&old));
+            std::ptr::null_mut()
+        });
+        assert!(moved.is_null());
+        assert_eq!(*records.borrow(), HashMap::from([(old, 48)]));
+    }
+
+    #[test]
+    fn in_place_realloc_replaces_the_size() {
+        use std::{cell::RefCell, collections::HashMap};
+        let old = 0x1000usize as *mut u8;
+        let records = RefCell::new(HashMap::from([(old, 48usize)]));
+        let moved = super::track_reallocation(old, 48, 64, |at, size, made| {
+            if made {
+                records.borrow_mut().insert(at, size);
+            } else {
+                records.borrow_mut().remove(&at);
+            }
+        }, || old);
+        assert_eq!(moved, old);
+        assert_eq!(*records.borrow(), HashMap::from([(old, 64)]));
+    }
 
     #[test]
     fn blocks_count_in_their_size_class() {
