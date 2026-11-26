@@ -150,6 +150,12 @@ pub struct Mip {
     /// In the mip tail: byte offset inside the tail block and the element
     /// position the mip starts at.
     pub tail: Option<Tail>,
+    /// Cached block width for column calculations.
+    pub block_width: u32,
+    /// Cached block height for row calculations.
+    pub block_height: u32,
+    /// Cached alignment log2 for shift operations.
+    pub alignment_log2: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +182,11 @@ pub struct Layout {
     /// The first mip in the tail; `mips.len()` without one.
     pub first_tail_mip: u32,
     pub mips: Vec<Mip>,
+    /// Precomputed contiguous runs for tiled copies per mip: (tiled_offset, linear_offset, len).
+    /// Empty for linear layouts. Computed once at layout construction.
+    mip_runs: Vec<Vec<(usize, usize, usize)>>,
+    /// Optimal chunk size for vectorized copies per mip (8, 16, 32, or 0 for scalar).
+    mip_chunk_sizes: Vec<u8>,
     /// Byte offsets inside a block for each coordinate, per axis.
     /// Empty for linear and unsupported modes.
     pattern: &'static SwizzlePattern,
@@ -312,7 +323,8 @@ impl Layout {
         let bpe = u64::from(d.element_bytes);
         let align = 256 / d.element_bytes;
         let three_d = d.dimension == Dimension::Tex3d;
-        let mut mips = vec![];
+        // The validated mip count is known before construction.
+        let mut mips = Vec::with_capacity(d.mips as usize);
         let mut offset = 0;
         for i in (0..d.mips).rev() {
             let h = padded_dim(d.height, i, d.block);
@@ -326,6 +338,9 @@ impl Layout {
                 depth_pitch: if three_d { d.depth } else { 1 },
                 offset,
                 tail: None,
+                block_width: align,
+                block_height: 1,
+                alignment_log2: 8, // 256 = 1 << 8
             });
             offset += u64::from(pitch) * u64::from(h) * bpe;
         }
@@ -340,8 +355,53 @@ impl Layout {
             alignment: 256,
             first_tail_mip: d.mips,
             mips,
+            mip_runs: Vec::new(),
+            mip_chunk_sizes: Vec::new(),
             pattern: &EMPTY_PATTERN,
         }
+    }
+
+    /// Precompute contiguous runs for a mip in a tiled layout.
+    /// Returns (runs, chunk_size) where runs are (tiled_offset, linear_offset, len)
+    /// and chunk_size is 8, 16, 32, or 0 for scalar fallback.
+    fn compute_mip_runs(
+        m: &Mip,
+        n: usize,
+        pattern: &SwizzlePattern,
+    ) -> (Vec<(usize, usize, usize)>, u8) {
+        let bw = m.block_width as usize;
+        let log2 = m.alignment_log2 as usize;
+        let tail_x = m.tail.map_or(0, |t| t.x as usize);
+        let pat = &pattern[0];
+        let mut runs = Vec::new();
+        let mut first_linear = 0;
+        // Compute tiled offset for x=0 (including tail offset)
+        let x0 = tail_x;
+        let mut first_tiled = ((x0 / bw) << log2) + pat[x0 % bw] as usize;
+        for x in 1..m.width {
+            let xi = (x as usize) + tail_x;
+            let offset = ((xi / bw) << log2) + pat[xi % bw] as usize;
+            let at = x as usize * n;
+            if offset != first_tiled + (at - first_linear) {
+                runs.push((first_tiled, first_linear, at - first_linear));
+                first_tiled = offset;
+                first_linear = at;
+            }
+        }
+        runs.push((first_tiled, first_linear, m.width as usize * n - first_linear));
+        // Compute optimal chunk size for vectorized copies.
+        let (body, _) = runs.split_at(runs.len().saturating_sub(1));
+        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
+            body.iter()
+                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
+        });
+        let chunk_size = match chunk_size {
+            Some(8) => 8,
+            Some(16) => 16,
+            Some(32) => 32,
+            _ => 0,
+        };
+        (runs, chunk_size)
     }
 
     fn tiled(d: Desc, block_log2: u32) -> Layout {
@@ -374,6 +434,9 @@ impl Layout {
         let mut mips = Vec::with_capacity(d.mips as usize);
         let mut first_tail_mip = d.mips;
         let mut slice_size = 0u64;
+        let alignment_log2 = block_log2;
+        let block_width = block[0];
+        let block_height = block[1];
         if d.mips == 1 {
             mips.push(Mip {
                 width: width(0),
@@ -384,6 +447,9 @@ impl Layout {
                 depth_pitch: if three_d { slices } else { 1 },
                 offset: 0,
                 tail: None,
+                block_width,
+                block_height,
+                alignment_log2,
             });
             slice_size = u64::from(mips[0].pitch)
                 * u64::from(mips[0].rows)
@@ -420,7 +486,9 @@ impl Layout {
                 fixed[0] /= b[0] / BLOCK_256_2D[2][0];
                 fixed[1] /= b[1] / BLOCK_256_2D[2][1];
             }
-            let mut sizes = vec![];
+            // Layout::new bounds d.mips by MAX_MIPS; these temporary
+            // sizes need no heap allocation.
+            let mut sizes = [0u64; MAX_MIPS as usize];
             for i in 0..d.mips {
                 let (w, h) = padded(i);
                 if w <= fixed[0] && h <= fixed[1] && d.mips - i <= max_in_tail {
@@ -433,7 +501,7 @@ impl Layout {
                 let depth = mip_depth(i).next_multiple_of(block[2]);
                 let one = u64::from(pitch) * u64::from(rows) * bpe;
                 slice_size += one;
-                sizes.push(one * u64::from(block[2]));
+                sizes[i as usize] = one * u64::from(block[2]);
                 mips.push(Mip {
                     width: width(i),
                     height: height(i),
@@ -443,6 +511,9 @@ impl Layout {
                     depth_pitch: if three_d { depth } else { 1 },
                     offset: 0,
                     tail: None,
+                    block_width,
+                    block_height,
+                    alignment_log2,
                 });
             }
             // Standard mips from the smallest up, after the tail block.
@@ -492,6 +563,9 @@ impl Layout {
                         x: x * micro[0],
                         y: y * micro[1],
                     }),
+                    block_width,
+                    block_height,
+                    alignment_log2,
                 });
                 pitch = (pitch >> 1).max(micro[0]);
                 rows = (rows >> 1).max(micro[1]);
@@ -512,6 +586,20 @@ impl Layout {
         } else {
             &EMPTY_PATTERN
         };
+        // Precompute runs and chunk sizes for each mip (only for addressable tiled layouts).
+        let n = d.element_bytes as usize;
+        let (mip_runs, mip_chunk_sizes) = if addressable {
+            let mut runs_vec = Vec::with_capacity(mips.len());
+            let mut chunks_vec = Vec::with_capacity(mips.len());
+            for m in &mips {
+                let (runs, chunk_size) = Self::compute_mip_runs(m, n, pattern);
+                runs_vec.push(runs);
+                chunks_vec.push(chunk_size);
+            }
+            (runs_vec, chunks_vec)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         Layout {
             desc: d,
             block,
@@ -522,6 +610,8 @@ impl Layout {
             alignment: block_bytes,
             first_tail_mip,
             mips,
+            mip_runs,
+            mip_chunk_sizes,
             pattern,
         }
     }
@@ -576,8 +666,9 @@ impl Layout {
     /// The part of an address that depends on the row (and depth in a
     /// thick block).
     fn row(&self, m: &Mip, y: u32, z: u32) -> u64 {
-        let [bw, bh, _] = self.block;
-        let log2 = self.alignment.trailing_zeros();
+        let bh = m.block_height;
+        let bw = m.block_width;
+        let log2 = m.alignment_log2;
         // In the tail the pattern of the shifted position gives the mip's
         // offset inside the tail block.
         let y = y + m.tail.map_or(0, |t| t.y);
@@ -587,9 +678,10 @@ impl Layout {
 
     /// The part of an address that depends on the column.
     fn column(&self, m: &Mip, x: u32) -> u64 {
-        let bw = self.block[0];
+        let bw = m.block_width;
+        let log2 = m.alignment_log2;
         let x = x + m.tail.map_or(0, |t| t.x);
-        (u64::from(x / bw) << self.alignment.trailing_zeros())
+        (u64::from(x / bw) << log2)
             + u64::from(self.pattern[0][(x % bw) as usize])
     }
 
@@ -719,30 +811,14 @@ impl Layout {
             }
             return Ok(());
         }
-        // The row and depth contribute one common base to every column, so
-        // the same contiguous runs repeat on every row, including mip tails.
-        let mut runs = Vec::new();
-        if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
-                }
-            }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
-        }
-        // A mip can end partway through the last run. Check the other runs
-        // once so each row can copy them as fixed-size chunks.
+        // For tiled layouts, use precomputed runs and chunk size.
+        // For linear layouts (non-packed), runs are empty and linear path uses copy_run.
+        let (runs, chunk_size) = if linear {
+            (&[][..], 0u8)
+        } else {
+            (&self.mip_runs[mip as usize][..], self.mip_chunk_sizes[mip as usize])
+        };
         let (body, last) = runs.split_at(runs.len().saturating_sub(1));
-        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-            body.iter()
-                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
-        });
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -754,13 +830,13 @@ impl Layout {
                 } else {
                     let tiled_row = (base + self.row(m, y, inner)) as usize;
                     match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
+                        8 if tiled_row.is_multiple_of(8) => {
                             copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
                         }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
+                        16 if tiled_row.is_multiple_of(16) => {
                             copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
                         }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
+                        32 if tiled_row.is_multiple_of(32) => {
                             copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
                         }
                         _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
