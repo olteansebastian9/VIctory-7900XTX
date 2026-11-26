@@ -90,15 +90,29 @@ pub(super) struct Names {
     symbols: Option<Symbols>,
 }
 
+type FromAddress = unsafe extern "system" fn(*mut std::ffi::c_void, u64, *mut u64, *mut u8) -> i32;
+
 /// The system's symbol library (asked for when a timeline is written, not
 /// at start).
 struct Symbols {
-    from_address: unsafe extern "system" fn(*mut std::ffi::c_void, u64, *mut u64, *mut u8) -> i32,
+    from_address: FromAddress,
     process: *mut std::ffi::c_void,
 }
 
 impl Symbols {
     fn load() -> Option<Symbols> {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // DbgHelp has process-wide state. Retain one module reference for
+        // the life of the process, rather than acquiring one per report.
+        static LOADED: std::sync::OnceLock<Option<FromAddress>> = std::sync::OnceLock::new();
+        let from_address = (*LOADED.get_or_init(Self::load_once))?;
+        // SAFETY: GetCurrentProcess returns a process pseudo-handle.
+        let process = unsafe { GetCurrentProcess() };
+        Some(Symbols { from_address, process })
+    }
+
+    fn load_once() -> Option<FromAddress> {
+        use windows_sys::Win32::Foundation::FreeLibrary;
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         type Initialize = unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, i32) -> i32;
@@ -110,12 +124,23 @@ impl Symbols {
             if module.is_null() {
                 return None;
             }
-            let options: Options = std::mem::transmute(GetProcAddress(module, c"SymSetOptions".as_ptr().cast())?);
-            let initialize: Initialize = std::mem::transmute(GetProcAddress(module, c"SymInitializeW".as_ptr().cast())?);
-            let from_address = std::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
-                unsafe extern "system" fn(*mut std::ffi::c_void, u64, *mut u64, *mut u8) -> i32,
-            >(GetProcAddress(module, c"SymFromAddr".as_ptr().cast())?);
+            // Resolve every export before initializing the shared symbol state.
+            let exports = (|| {
+                let options = std::mem::transmute::<unsafe extern "system" fn() -> isize, Options>(
+                    GetProcAddress(module, c"SymSetOptions".as_ptr().cast())?,
+                );
+                let initialize = std::mem::transmute::<unsafe extern "system" fn() -> isize, Initialize>(
+                    GetProcAddress(module, c"SymInitializeW".as_ptr().cast())?,
+                );
+                let from_address = std::mem::transmute::<unsafe extern "system" fn() -> isize, FromAddress>(
+                    GetProcAddress(module, c"SymFromAddr".as_ptr().cast())?,
+                );
+                Some((options, initialize, from_address))
+            })();
+            let Some((options, initialize, from_address)) = exports else {
+                FreeLibrary(module);
+                return None;
+            };
             let process = GetCurrentProcess();
             // Undecorated names, loaded when asked for, no dialogs.
             options(0x2 | 0x4 | 0x200);
@@ -125,11 +150,16 @@ impl Symbols {
             let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_path_buf())).unwrap_or_default();
             let beside: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(beside.as_os_str()).chain([0]).collect();
             initialize(process, beside.as_ptr(), 1);
-            Some(Symbols { from_address, process })
+            Some(from_address)
         }
     }
 
     fn name(&self, address: usize) -> Option<String> {
+        // Serialize our own DbgHelp lookups; other callers of the system
+        // library would still need to coordinate separately.
+        static LOOKUPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOOKUPS.lock().unwrap_or_else(|e| e.into_inner());
+        let address = address.checked_sub(1)?;
         // `SYMBOL_INFO`: 88 bytes with the name's first character at 84.
         const NAME: usize = 84;
         const ROOM: usize = 512;
@@ -141,7 +171,7 @@ impl Symbols {
         unsafe {
             at.cast::<u32>().write(88);
             at.add(80).cast::<u32>().write(ROOM as u32);
-            if (self.from_address)(self.process, address as u64 - 1, &mut off, at) == 0 {
+            if (self.from_address)(self.process, address as u64, &mut off, at) == 0 {
                 return None;
             }
             let name = std::ffi::CStr::from_ptr(at.add(NAME).cast());
