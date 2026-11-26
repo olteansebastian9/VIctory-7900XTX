@@ -1336,6 +1336,55 @@ fn give_back(v: Vec<u8>) {
 mod snapshot_budget_tests {
     use super::snapshot_keep_count;
 
+    /// Run alone in a fresh process: the global idle pool and its OnceLock
+    /// configuration must not be shared with other tests.
+    #[test]
+    #[ignore = "synthetic allocation benchmark; run alone in a fresh process"]
+    fn benchmark_snapshot_pool_retention() {
+        use super::{give_back, pooled, snapshot_pool_limit, snapshots_kept, POOL};
+        use std::time::Instant;
+        const MIB: usize = 1 << 20;
+        let state = || {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            (pool.len(), pool.iter().map(Vec::capacity).sum::<usize>())
+        };
+        assert_eq!(state(), (0, 0), "run only this test in a fresh process");
+        let limit = snapshot_pool_limit();
+        println!("snapshot idle limit bytes: {:?}; count limit: {}", limit, snapshots_kept());
+        for cycle in 0..3 {
+            let start = Instant::now();
+            let mut active = Vec::new();
+            let mut hits = 0;
+            // Mixed sizes, all simultaneously active. Touch the entire buffer.
+            for size in [64, 64, 64, 64, 16, 16, 16, 16, 16, 16, 16, 16] {
+                let before = state().0;
+                let mut v = pooled(size * MIB);
+                if state().0 < before { hits += 1; }
+                v.resize(size * MIB, (cycle + 1) as u8);
+                assert_eq!(v[0], (cycle + 1) as u8);
+                assert_eq!(v[v.len() - 1], (cycle + 1) as u8);
+                std::hint::black_box(&v);
+                active.push(v);
+            }
+            let active_capacity: usize = active.iter().map(Vec::capacity).sum();
+            let acquire = start.elapsed();
+            let release_start = Instant::now();
+            for v in active { give_back(v); }
+            let release = release_start.elapsed();
+            let (count, idle) = state();
+            assert!(count <= snapshots_kept());
+            if let Some(cap) = limit { assert!(idle <= cap); }
+            println!("cycle {}: hits {}/12; active {} bytes; idle {} bytes in {} buffers; acquire/fill {:?}; release {:?}",
+                cycle + 1, hits, active_capacity, idle, count, acquire, release);
+        }
+        let gone = {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pool)
+        };
+        drop(gone);
+        assert_eq!(state(), (0, 0));
+    }
+
     #[test]
     fn snapshot_budget_preserves_soft_default_and_caps_strict_mode() {
         let mib = 1usize << 20;

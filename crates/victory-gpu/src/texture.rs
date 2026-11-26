@@ -461,6 +461,45 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 mod read_scratch_tests {
     use super::use_read_scratch;
 
+    /// Real thread-local scratch capacity, sampled after each callback.
+    #[test]
+    #[ignore = "synthetic allocation benchmark; run alone in a fresh process"]
+    fn benchmark_texture_scratch_retention() {
+        use super::{read_scratch_limit, with_read, READ};
+        use std::sync::{Arc, Barrier};
+        const MIB: usize = 1 << 20;
+        let limit = read_scratch_limit();
+        println!("per-thread scratch idle limit bytes: {:?}", limit);
+        let barrier = Arc::new(Barrier::new(4));
+        let workers: Vec<_> = (0..4).map(|_| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut samples = [0usize; 3];
+                for (phase, size) in [32, 4, 32].into_iter().enumerate() {
+                    with_read(size * MIB, |bytes| {
+                        bytes.fill((phase + 1) as u8);
+                        std::hint::black_box(&*bytes);
+                    });
+                    samples[phase] = READ.with(|read| read.borrow().capacity());
+                    // All threads have completed this phase before moving on.
+                    barrier.wait();
+                }
+                samples
+            })
+        }).collect();
+        let mut totals = [0usize; 3];
+        for worker in workers {
+            let samples = worker.join().unwrap();
+            for (total, capacity) in totals.iter_mut().zip(samples) {
+                *total += capacity;
+            }
+        }
+        for (phase, total) in totals.into_iter().enumerate() {
+            if let Some(cap) = limit { assert!(total <= cap.saturating_mul(4)); }
+            println!("phase {}: total idle scratch {} bytes across 4 threads", phase + 1, total);
+        }
+    }
+
     #[test]
     fn scratch_limit_releases_only_after_the_read() {
         let mut read = Vec::with_capacity(64);
