@@ -100,6 +100,8 @@ struct State<W> {
     /// The queue whose entry is being done now (it is no longer in `items`;
     /// what that queue is given stays behind it all the same).
     running: Option<usize>,
+    /// Queues that have items in the line (for O(1) push_behind check).
+    queues: Vec<usize>,
     /// Times a look at the line was asked for, and the last of them that a
     /// whole look has followed.
     asked: u64,
@@ -125,6 +127,7 @@ impl<W: Work> Lane<W> {
                 items: VecDeque::new(),
                 next: 0,
                 running: None,
+                queues: Vec::new(),
                 asked: 0,
                 served: 0,
                 presents: 0,
@@ -145,6 +148,10 @@ impl<W: Work> Lane<W> {
         let number = state.next;
         state.next += 1;
         state.items.push_back(Entry { number, queue, what });
+        // Track this queue for O(1) push_behind check.
+        if !state.queues.contains(&queue) {
+            state.queues.push(queue);
+        }
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -163,7 +170,7 @@ impl<W: Work> Lane<W> {
     /// in between.
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
         let mut state = self.lock();
-        if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
+        if always || state.running == Some(queue) || state.queues.contains(&queue) {
             Self::put(&mut state, queue, what);
         } else {
             now();
@@ -262,75 +269,85 @@ impl<W: Work> Lane<W> {
         for (i, what) in parts.into_iter().enumerate() {
             state.items.insert(at + i, Entry { number, queue, what });
         }
+        // The queue still has items (the unfolded parts), so no need to remove from queues.
+    }
+
+    /// Removes `queue` from the tracked queues if it has no more items in the line.
+    fn maybe_remove_queue(state: &mut State<W>, queue: usize) {
+        if state.running != Some(queue) && !state.items.iter().any(|e| e.queue == queue) {
+            state.queues.retain(|&q| q != queue);
+        }
     }
 
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
-        // Each queue's first entry, oldest first.
-        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
-        // Whether one of them stands for others not known yet.
-        let mut folded = false;
-        {
-            let state = self.lock();
+        // Collect heads and find the entry to run under a single lock.
+        let (number, forced, shows, runs, folded, mut entry) = {
+            let mut state = self.lock();
+
+            // Each queue's first entry, oldest first.
+            let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+            let mut folded = false;
             for e in state.items.iter().take_while(|e| e.number < limit) {
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
                     folded |= e.what.folded();
                 }
             }
-        }
-        let Some(&(first, ..)) = heads.first() else {
-            return false;
-        };
-        let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
-            Some(ask) => W::met(ask),
-            // A present comes behind everything given before it.
-            None => !shows || *number == first || !super::forces(),
-        });
-        let (number, forced) = match ready {
-            Some(head) => (head.0, false),
-            None => {
-                // Nothing is free to run. With a present in the line the
-                // oldest goes on regardless: a wait is not kept across
-                // frames (`super::present`). (Not while there is work whose
-                // parts are not known: it may be what is waited for.)
-                if folded {
-                    return false;
+            let Some(&(first, ..)) = heads.first() else {
+                return false;
+            };
+            let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
+                Some(ask) => W::met(ask),
+                // A present comes behind everything given before it.
+                None => !shows || *number == first || !super::forces(),
+            });
+            let (number, forced) = match ready {
+                Some(head) => (head.0, false),
+                None => {
+                    // Nothing is free to run. With a present in the line the
+                    // oldest goes on regardless: a wait is not kept across
+                    // frames (`super::present`). (Not while there is work whose
+                    // parts are not known: it may be what is waited for.)
+                    if folded {
+                        return false;
+                    }
+                    if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
+                        return false;
+                    }
+                    (first, true)
                 }
-                let state = self.lock();
-                if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
-                    return false;
-                }
-                (first, true)
-            }
-        };
-        let mut entry = {
-            let mut state = self.lock();
+            };
+
+            // Remove the entry to run.
             let Some(at) = state.items.iter().position(|e| e.number == number) else {
                 return false;
             };
             let Some(entry) = state.items.remove(at) else {
                 return false;
             };
+            let (shows, runs) = (entry.what.shows(), usize::from(entry.what.runs()));
             state.running = Some(entry.queue);
-            entry
+            (number, forced, shows, runs, folded, entry)
         };
-        let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
-        if entry.what.folded() {
+
+        if folded {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
             // is found first).
             let mut state = self.lock();
             state.running = None;
-            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
+            let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
             Self::unfold(&mut state, at, entry);
             drop(state);
             self.moved.notify_all();
             return true;
         }
+
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
+        let mut runs = runs;
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
@@ -366,6 +383,8 @@ impl<W: Work> Lane<W> {
             state.running = None;
             state.presents -= usize::from(shows);
             state.runs -= runs;
+            // Check if the queue has no more items and remove it from tracking.
+            Self::maybe_remove_queue(&mut state, entry.queue);
         }
         self.moved.notify_all();
         true

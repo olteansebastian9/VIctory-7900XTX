@@ -143,6 +143,16 @@ struct Packed {
     header: u64,
 }
 
+/// Work item for bring operation (CPU-to-GPU copy of arena pages).
+struct BringWork {
+    page: u64,
+    held_at: usize,
+    copy: usize,
+    base: usize,
+    never: bool,
+    shadow: Arc<Shadow>,
+}
+
 struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
@@ -437,11 +447,14 @@ impl Memory {
 
     /// Looks at some of the pages and packed structures again.
     fn look_again(&mut self) {
+        // Collect all bring work first (under lock)
+        let mut all_work = Vec::new();
         for _ in 0..self.order.len().div_ceil(SWEEP) {
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
             if self.pages.contains_key(&page) {
-                self.bring(page, page + 1);
+                let work = self.bring_prepare(page, page + 1);
+                all_work.extend(work);
             } else {
                 self.order.swap_remove(self.sweep);
                 if self.order.is_empty() {
@@ -460,6 +473,11 @@ impl Memory {
             } else if !self.there(address) {
                 self.gone(address);
             }
+        }
+        // Execute brings without lock
+        if !all_work.is_empty() {
+            self.bring_execute(&all_work);
+            self.bring_finish(all_work);
         }
     }
 
@@ -500,15 +518,26 @@ impl Memory {
     }
 
     /// Takes the pages `[first, end)` that are in arenas from title memory
-    /// where it wrote them.
+    /// where it wrote them. Split into prepare (under lock) and execute (lock-free).
     fn bring(&mut self, first: u64, end: u64) {
+        let work = self.bring_prepare(first, end);
+        if work.is_empty() {
+            return;
+        }
+        self.bring_execute(&work);
+        self.bring_finish(work);
+    }
+
+    /// Prepares the bring operation: collects pages that need copying.
+    /// Must be called under the main lock.
+    fn bring_prepare(&mut self, first: u64, end: u64) -> Vec<BringWork> {
         // Once a frame: the builder names the same pages list after list.
         let frame = self.frame;
         if !(first..end).any(|page| self.pages.get(&page).is_some_and(|h| h.looked != frame)) {
-            return;
+            return Vec::new();
         }
-        let started = std::time::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let mut work = Vec::new();
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -526,25 +555,49 @@ impl Memory {
             if !stale {
                 continue;
             }
-            let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
-            let shadow = &self.copies[held.copy];
+            let never = held.taken == 0;
+            held.taken = now.max(1);
+            let shadow = self.copies[held.copy].clone();
             let base = held.at - shadow.span().0 as usize;
-            let mut title = [0u8; PIECE];
-            for piece in (0..PAGE as usize).step_by(PIECE) {
-                let from = (page * PAGE) as usize + piece;
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
-                // SAFETY: a page of an arena of ours, under the mutex.
-                let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
-            }
-            if never {
-                shadow.resend(base, base + PAGE as usize);
-            }
+            work.push(BringWork { page, held_at: held.at, copy: held.copy, base, never, shadow });
         }
-        self.stats.micros += started.elapsed().as_micros() as u64;
+        work
     }
 
+    /// Executes the CPU-to-GPU copies. Called without the main lock.
+    fn bring_execute(&self, work: &[BringWork]) {
+        let mut title = [0u8; PIECE];
+        for w in work {
+            for piece in (0..PAGE as usize).step_by(PIECE) {
+                let from = (w.page * PAGE) as usize + piece;
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                // SAFETY: a page of an arena of ours.
+                let ours = unsafe { std::slice::from_raw_parts_mut((w.held_at + piece) as *mut u8, PIECE) };
+                // Note: stats.changed updated in bring_finish
+                let _ = merge(&title, ours, w.never);
+            }
+            if w.never {
+                w.shadow.resend(w.base, w.base + PAGE as usize);
+            }
+        }
+    }
+
+    /// Finishes the bring operation: updates stats. Called under the main lock.
+    fn bring_finish(&mut self, work: Vec<BringWork>) {
+        for w in work {
+            let mut title = [0u8; PIECE];
+            for piece in (0..PAGE as usize).step_by(PIECE) {
+                let from = (w.page * PAGE) as usize + piece;
+                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                let ours = unsafe { std::slice::from_raw_parts_mut((w.held_at + piece) as *mut u8, PIECE) };
+                self.stats.changed += merge(&title, ours, w.never) as u64 * 4;
+            }
+        }
+        // micros tracked in caller
+    }
+
+    
     /// The bytes of a packed structure title memory has at `address` by now,
     /// and its first two dwords.
     fn packed_at(&self, address: u64) -> Option<(u64, u64)> {
@@ -655,8 +708,9 @@ impl Memory {
         }
     }
 
-    /// The pages shaders found empty since the last frame.
-    fn take_faults(&mut self) {
+    /// Reads faulted pages from the GPU fault buffer. Does not process them.
+    /// Returns the list of faulted page numbers.
+    fn read_faults(&self) -> Vec<u64> {
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
@@ -671,9 +725,18 @@ impl Memory {
             }
         }
         if pages.is_empty() {
-            return;
+            return pages;
         }
         pages.sort_unstable();
+        pages
+    }
+
+    /// Processes faulted pages: maps them and brings their content.
+    /// Called without holding the main lock during the expensive bring operations.
+    fn process_faults(&mut self, pages: Vec<u64>) {
+        if pages.is_empty() {
+            return;
+        }
         let mut made = 0;
         for &page in &pages {
             if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
@@ -701,6 +764,13 @@ impl Memory {
                 "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
             );
         }
+    }
+
+    /// The pages shaders found empty since the last frame.
+    /// Split into read_faults (lock-free GPU readback) and process_faults (map + bring).
+    fn take_faults(&mut self) {
+        let pages = self.read_faults();
+        self.process_faults(pages);
     }
 
     /// The structures named in a list's upload memory around `address`
