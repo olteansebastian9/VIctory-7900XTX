@@ -373,22 +373,49 @@ impl Layout {
         let log2 = m.alignment_log2 as usize;
         let tail_x = m.tail.map_or(0, |t| t.x as usize);
         let pat = &pattern[0];
+        let width = m.width as usize;
+        // Whole blocks repeat the same column offsets. Reuse the first
+        // block's runs only when a run cannot cross a block boundary.
+        let repeat = tail_x == 0
+            && width >= 2 * bw
+            && pat[bw - 1] as usize + n != (1usize << log2) + pat[0] as usize;
+        let scan_width = if repeat { bw } else { width };
         let mut runs = Vec::new();
         let mut first_linear = 0;
-        // Compute tiled offset for x=0 (including tail offset)
-        let x0 = tail_x;
-        let mut first_tiled = ((x0 / bw) << log2) + pat[x0 % bw] as usize;
-        for x in 1..m.width {
-            let xi = (x as usize) + tail_x;
+        let mut first_tiled = ((tail_x / bw) << log2) + pat[tail_x % bw] as usize;
+        for x in 1..scan_width {
+            let xi = x + tail_x;
             let offset = ((xi / bw) << log2) + pat[xi % bw] as usize;
-            let at = x as usize * n;
+            let at = x * n;
             if offset != first_tiled + (at - first_linear) {
                 runs.push((first_tiled, first_linear, at - first_linear));
                 first_tiled = offset;
                 first_linear = at;
             }
         }
-        runs.push((first_tiled, first_linear, m.width as usize * n - first_linear));
+        runs.push((first_tiled, first_linear, scan_width * n - first_linear));
+        if repeat {
+            let per_block = runs.len();
+            let full_blocks = width / bw;
+            let block_row_bytes = bw * n;
+            let remaining = (width % bw) * n;
+            let tail_runs = runs.partition_point(|&(_, linear, _)| linear < remaining);
+            runs.reserve_exact((full_blocks - 1) * per_block + tail_runs);
+            for block in 1..full_blocks {
+                let tiled_base = block << log2;
+                let linear_base = block * block_row_bytes;
+                for i in 0..per_block {
+                    let (tiled, linear, len) = runs[i];
+                    runs.push((tiled_base + tiled, linear_base + linear, len));
+                }
+            }
+            let tiled_base = full_blocks << log2;
+            let linear_base = full_blocks * block_row_bytes;
+            for i in 0..tail_runs {
+                let (tiled, linear, len) = runs[i];
+                runs.push((tiled_base + tiled, linear_base + linear, len.min(remaining - linear)));
+            }
+        }
         // Compute optimal chunk size for vectorized copies.
         let (body, _) = runs.split_at(runs.len().saturating_sub(1));
         let chunk_size = body.first().map(|run| run.2).filter(|&size| {
