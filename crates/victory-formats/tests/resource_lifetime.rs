@@ -239,8 +239,8 @@ fn concurrent_layout_read_only() {
                     for slice in 0..m.depth {
                         for y in 0..m.height {
                             for x in 0..m.width {
-                                let addr1 = l.offset(mip as u32, x as u32, y as u32, slice as u32).unwrap();
-                                let addr2 = l.offset(mip as u32, x as u32, y as u32, slice as u32).unwrap();
+                                let addr1 = l.offset(mip as u32, x, y, slice).unwrap();
+                                let addr2 = l.offset(mip as u32, x, y, slice).unwrap();
                                 if addr1 != addr2 {
                                     errors.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -330,8 +330,8 @@ fn address_bijection_all_mips_slices() {
             for slice in 0..m.depth {
                 for y in 0..m.height {
                     for x in 0..m.width {
-                        let addr1 = l.offset(mip as u32, x as u32, y as u32, slice as u32).unwrap();
-                        let addr2 = l.offset(mip as u32, x as u32, y as u32, slice as u32).unwrap();
+                        let addr1 = l.offset(mip as u32, x, y, slice).unwrap();
+                        let addr2 = l.offset(mip as u32, x, y, slice).unwrap();
                         assert_eq!(addr1, addr2, "non-deterministic offset mip={mip} slice={slice} swizzle={swizzle:?}");
                     }
                 }
@@ -344,7 +344,7 @@ fn address_bijection_all_mips_slices() {
             for slice in 0..m.depth {
                 for y in 0..m.height {
                     for x in 0..m.width {
-                        let addr = l.offset(mip as u32, x as u32, y as u32, slice as u32).unwrap();
+                        let addr = l.offset(mip as u32, x, y, slice).unwrap();
                         assert!(seen.insert(addr), "duplicate offset mip={mip} x={x} y={y} slice={slice} swizzle={swizzle:?}");
                     }
                 }
