@@ -30,7 +30,7 @@
 //! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 //! EXPRESS OR IMPLIED.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -182,14 +182,18 @@ pub struct Layout {
     /// The first mip in the tail; `mips.len()` without one.
     pub first_tail_mip: u32,
     pub mips: Vec<Mip>,
-    /// Precomputed contiguous runs for tiled copies per mip: (tiled_offset, linear_offset, len).
-    /// Empty for linear layouts. Computed once at layout construction.
-    mip_runs: Vec<Vec<(usize, usize, usize)>>,
-    /// Optimal chunk size for vectorized copies per mip (8, 16, 32, or 0 for scalar).
-    mip_chunk_sizes: Vec<u8>,
+    /// Immutable copy metadata, shared by clones of this layout.
+    /// Absent for linear and unsupported layouts.
+    copy_plan: Option<Arc<Vec<MipCopyPlan>>>,
     /// Byte offsets inside a block for each coordinate, per axis.
     /// Empty for linear and unsupported modes.
     pattern: &'static SwizzlePattern,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MipCopyPlan {
+    runs: Vec<(usize, usize, usize)>,
+    chunk_size: u8,
 }
 
 type SwizzlePattern = [Vec<u32>; 3];
@@ -355,8 +359,7 @@ impl Layout {
             alignment: 256,
             first_tail_mip: d.mips,
             mips,
-            mip_runs: Vec::new(),
-            mip_chunk_sizes: Vec::new(),
+            copy_plan: None,
             pattern: &EMPTY_PATTERN,
         }
     }
@@ -615,17 +618,15 @@ impl Layout {
         };
         // Precompute runs and chunk sizes for each mip (only for addressable tiled layouts).
         let n = d.element_bytes as usize;
-        let (mip_runs, mip_chunk_sizes) = if addressable {
-            let mut runs_vec = Vec::with_capacity(mips.len());
-            let mut chunks_vec = Vec::with_capacity(mips.len());
+        let copy_plan = if addressable {
+            let mut plans = Vec::with_capacity(mips.len());
             for m in &mips {
                 let (runs, chunk_size) = Self::compute_mip_runs(m, n, pattern);
-                runs_vec.push(runs);
-                chunks_vec.push(chunk_size);
+                plans.push(MipCopyPlan { runs, chunk_size });
             }
-            (runs_vec, chunks_vec)
+            Some(Arc::new(plans))
         } else {
-            (Vec::new(), Vec::new())
+            None
         };
         Layout {
             desc: d,
@@ -637,8 +638,7 @@ impl Layout {
             alignment: block_bytes,
             first_tail_mip,
             mips,
-            mip_runs,
-            mip_chunk_sizes,
+            copy_plan,
             pattern,
         }
     }
@@ -843,7 +843,8 @@ impl Layout {
         let (runs, chunk_size) = if linear {
             (&[][..], 0u8)
         } else {
-            (&self.mip_runs[mip as usize][..], self.mip_chunk_sizes[mip as usize])
+            let plan = &self.copy_plan.as_ref().ok_or(Error::Unsupported)?[mip as usize];
+            (&plan.runs[..], plan.chunk_size)
         };
         let (body, last) = runs.split_at(runs.len().saturating_sub(1));
         for z in 0..depth {
@@ -1060,6 +1061,24 @@ mod tests {
             samples: 1,
             swizzle,
         }
+    }
+
+    #[test]
+    fn cloned_layouts_share_copy_metadata() {
+        let original = Layout::new(&desc(513, 39, 6, 4, Swizzle::SW_4KB_S)).unwrap();
+        let cloned = original.clone();
+        assert_eq!(original, cloned);
+        assert!(Arc::ptr_eq(original.copy_plan.as_ref().unwrap(), cloned.copy_plan.as_ref().unwrap()));
+        let size = original.size as usize;
+        drop(original);
+        let input = vec![0x53; size];
+        let pitch = cloned.mips[0].width as usize * 4;
+        let len = pitch * cloned.mips[0].height as usize;
+        let mut output = vec![0; len];
+        cloned.detile(&input, 0, 0, &mut output, pitch, len).unwrap();
+        assert!(output.iter().all(|&v| v == 0x53));
+        let linear = Layout::new(&desc(64, 8, 1, 4, Swizzle::LINEAR)).unwrap();
+        assert!(linear.copy_plan.is_none());
     }
 
     #[test]
