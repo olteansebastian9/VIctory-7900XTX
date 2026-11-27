@@ -309,12 +309,45 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+/// Number of shards for texture/staging pools to reduce lock contention.
+const POOL_SHARDS: usize = 8;
 
-fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+/// Sharded pool: multiple Pool instances, one per shard.
+struct ShardedPool<B> {
+    shards: [Mutex<Pool<B>>; POOL_SHARDS],
 }
+
+impl<B: Clone> ShardedPool<B> {
+    /// Selects a shard based on the current thread ID for cache locality.
+    fn shard_index(&self) -> usize {
+        // Use thread ID for shard selection - same thread tends to allocate
+        // similar sizes, giving better cache locality within a shard.
+        let thread_id = std::thread::current().id();
+        // Hash the thread ID to get a shard index
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        thread_id.hash(&mut hasher);
+        (hasher.finish() as usize) & (POOL_SHARDS - 1)
+    }
+
+    fn shard(&self, index: usize) -> std::sync::MutexGuard<'_, Pool<B>> {
+        self.shards[index].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn shard_default(&self) -> std::sync::MutexGuard<'_, Pool<B>> {
+        self.shard(self.shard_index())
+    }
+}
+
+/// Texture block pool (64 MB blocks), sharded to reduce lock contention.
+static TEXTURES: ShardedPool<ID3D12Heap> = ShardedPool {
+    shards: [const { Mutex::new(Pool::new(SPARE_KEPT)) }; POOL_SHARDS],
+};
+
+/// Staging buffer pool (64 MB blocks), sharded to reduce lock contention.
+static STAGING: ShardedPool<Upload> = ShardedPool {
+    shards: [const { Mutex::new(Pool::new(STAGING_KEPT)) }; POOL_SHARDS],
+};
 
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
@@ -322,13 +355,16 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    let total_blocks: usize = TEXTURES.shards.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).blocks()).sum();
+    (total_blocks as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let texture_blocks: usize = TEXTURES.shards.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).blocks()).sum();
+    let staging_blocks: usize = STAGING.shards.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).blocks()).sum();
+    [texture_blocks as u64 * (BLOCK >> 20), staging_blocks as u64 * (BLOCK >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -336,7 +372,7 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        STAGING.shard_default().give(self.0, now());
     }
 }
 
@@ -348,7 +384,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let (piece, memory, again) = STAGING.shard_default().take(bytes, 512, now(), || {
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
@@ -409,7 +445,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            TEXTURES.shard_default().give(gone.piece, now());
         }
         left
     }
@@ -616,7 +652,7 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = TEXTURES.shard_default().take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -651,7 +687,9 @@ pub(crate) unsafe fn texture(
                 where_the_card_reads(&heap, &made, piece);
                 crate::book::block(&heap, &made, piece.start, BLOCK);
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    // For diagnostics, we need to find the block across all shards
+                    let block = TEXTURES.shards.iter()
+                        .find_map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since)));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
                         "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
@@ -667,7 +705,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            TEXTURES.shard_default().give(piece, now());
             None
         }
     }
@@ -826,7 +864,7 @@ mod tests {
         // SAFETY: a valid description.
         let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
-        let resting = || lock(&TEXTURES).resting.len();
+        let resting = || TEXTURES.shards.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).resting.len()).sum::<usize>();
         let before = resting();
         let other = t.clone();
         drop(t);
@@ -839,7 +877,7 @@ mod tests {
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
-            lock(&STAGING).rested(u64::MAX);
+            STAGING.shards.iter().for_each(|s| s.lock().unwrap_or_else(|e| e.into_inner()).rested(u64::MAX));
             let (_piece, _, _, data) = staging(host, 4096).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
