@@ -317,6 +317,17 @@ struct ShardedPool<B> {
     shards: [Mutex<Pool<B>>; POOL_SHARDS],
 }
 
+/// A piece of a sharded pool, and the shard it was taken from. It goes back
+/// to that shard whichever thread lets go of it: a piece's shard is chosen by
+/// the thread that took it, never by the one that gives it back (a staging
+/// piece is dropped by whichever thread resets the list, a texture's piece
+/// by whichever thread releases it last).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShardedPiece {
+    shard: usize,
+    piece: Piece,
+}
+
 impl<B: Clone> ShardedPool<B> {
     /// Selects a shard based on the current thread ID for cache locality.
     fn shard_index(&self) -> usize {
@@ -334,8 +345,34 @@ impl<B: Clone> ShardedPool<B> {
         self.shards[index].lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn shard_default(&self) -> std::sync::MutexGuard<'_, Pool<B>> {
-        self.shard(self.shard_index())
+    fn take(
+        &self,
+        len: u64,
+        align: u64,
+        now: u64,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(ShardedPiece, B, bool)> {
+        let shard = self.shard_index();
+        let (piece, memory, again) = self.shard(shard).take(len, align, now, make)?;
+        Some((ShardedPiece { shard, piece }, memory, again))
+    }
+
+    fn take_ripe(
+        &self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(ShardedPiece, B, bool)> {
+        let shard = self.shard_index();
+        let (piece, memory, again) = self.shard(shard).take_ripe(len, align, now, ripe, make)?;
+        Some((ShardedPiece { shard, piece }, memory, again))
+    }
+
+    /// Gives a piece back to the shard it was taken from.
+    fn give(&self, piece: ShardedPiece, now: u64) {
+        self.shard(piece.shard).give(piece.piece, now);
     }
 }
 
@@ -368,11 +405,11 @@ pub(crate) fn memory() -> [u64; 2] {
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
-pub(crate) struct StagingPiece(Piece);
+pub(crate) struct StagingPiece(ShardedPiece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        STAGING.shard_default().give(self.0, now());
+        STAGING.give(self.0, now());
     }
 }
 
@@ -384,21 +421,21 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = STAGING.shard_default().take(bytes, 512, now(), || {
+    let (piece, memory, again) = STAGING.take(bytes, 512, now(), || {
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
-    let data = unsafe { memory.1.add(piece.start as usize) };
+    let data = unsafe { memory.1.add(piece.piece.start as usize) };
     if again {
         // What is not detiled into it (an unmapped texture) uploads zeros,
         // as from a buffer of its own.
         // SAFETY: the piece is ours alone.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
-    Some((owned, memory.0, piece.start, data))
+    Some((owned, memory.0, piece.piece.start, data))
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -407,7 +444,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
 struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
-    piece: Piece,
+    piece: ShardedPiece,
 }
 
 struct Methods([*const (); 3]);
@@ -444,8 +481,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            TEXTURES.shard_default().give(gone.piece, now());
+            HELD.fetch_sub(gone.piece.piece.len, Ordering::Relaxed);
+            TEXTURES.give(gone.piece, now());
         }
         left
     }
@@ -608,7 +645,7 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: ShardedPiece) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
     // SAFETY: a COM object of ours with one reference, which this takes and
@@ -652,7 +689,7 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = TEXTURES.shard_default().take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = TEXTURES.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -675,27 +712,27 @@ pub(crate) unsafe fn texture(
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
-    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
+    let result = unsafe { device.CreatePlacedResource(&heap, piece.piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
+            HELD.fetch_add(piece.piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
-                where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                where_the_card_reads(&heap, &made, piece.piece);
+                crate::book::block(&heap, &made, piece.piece.start, BLOCK);
                 crate::book::note(made.as_raw() as usize, || {
                     // For diagnostics, we need to find the block across all shards
                     let block = TEXTURES.shards.iter()
-                        .find_map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since)));
+                        .find_map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).blocks.get(piece.piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since)));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
                         "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
-                        piece.start,
-                        piece.len,
-                        piece.block,
+                        piece.piece.start,
+                        piece.piece.len,
+                        piece.piece.block,
                         heap.as_raw() as usize,
                         now().saturating_sub(since) as f64 / 1e3,
                         crate::host::submissions()
@@ -705,7 +742,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            TEXTURES.shard_default().give(piece, now());
+            TEXTURES.give(piece, now());
             None
         }
     }
@@ -771,6 +808,36 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
         assert!(none.take(65536, 65536, 0, || None).is_none());
+    }
+
+    /// The crash of frame 1602: a piece taken on one thread and let go on
+    /// another went back to the other thread's shard, and `rested` there
+    /// indexed a block that shard never made ("len is 0 but the index is 0").
+    #[test]
+    fn a_piece_given_back_on_another_thread_returns_to_its_own_shard() {
+        let pool: ShardedPool<u32> = ShardedPool { shards: [const { Mutex::new(Pool::new(SPARE)) }; POOL_SHARDS] };
+        // Taken on this thread: the piece belongs to this thread's shard.
+        let (piece, _, _) = pool.take(65536, 65536, 0, || Some(1)).unwrap();
+        let shard = piece.shard;
+        assert!(pool.shard(shard).blocks.get(piece.piece.block).is_some());
+        // Handed to another thread and given back there.
+        std::thread::scope(|s| {
+            s.spawn(|| pool.give(piece, 10)).join().unwrap();
+        });
+        // It rests in its own shard, and in no other.
+        assert_eq!(pool.shard(shard).resting.len(), 1);
+        let elsewhere: usize =
+            (0..POOL_SHARDS).filter(|&i| i != shard).map(|i| pool.shard(i).resting.len()).sum();
+        assert_eq!(elsewhere, 0);
+        // Resting it in its own shard frees the range in the block it came
+        // from, and does not panic on a shard that never made a block.
+        pool.shard(shard).rested(10 + REST);
+        assert!(pool.shard(shard).resting.is_empty());
+        assert!(pool.shard(shard).blocks[piece.piece.block].as_ref().is_some_and(|b| b.free.whole(BLOCK)));
+        // Taken again from the same shard once it has rested.
+        let (again, _, used_before) = pool.take(65536, 65536, 10 + REST, || Some(2)).unwrap();
+        assert_eq!((again.shard, again.piece.block, again.piece.start), (shard, piece.piece.block, piece.piece.start));
+        assert!(used_before);
     }
 
     #[test]
