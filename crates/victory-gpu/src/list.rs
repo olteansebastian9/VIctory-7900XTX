@@ -222,8 +222,28 @@ unsafe impl Send for Idle {}
 /// frame in gameplay, each two command allocators and two lists, and for
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
+///
+/// Sharded to reduce lock contention when multiple threads recycle/take
+/// host lists concurrently.
 #[cfg(windows)]
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+const IDLE_SHARDS: usize = 8;
+#[cfg(windows)]
+static IDLE: [std::sync::Mutex<(Vec<Idle>, u64)>; IDLE_SHARDS] = {
+    const EMPTY: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+    [EMPTY; IDLE_SHARDS]
+};
+
+/// Returns the shard index for a host list pointer address.
+#[cfg(windows)]
+fn idle_shard(addr: usize) -> usize {
+    addr & (IDLE_SHARDS - 1)
+}
+
+/// Locks the shard for a host list address.
+#[cfg(windows)]
+fn idle_lock(addr: usize) -> std::sync::MutexGuard<'static, (Vec<Idle>, u64)> {
+    IDLE[idle_shard(addr)].lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
@@ -246,15 +266,15 @@ fn pools() -> bool {
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
-    let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
-            idle.1 -= bytes;
-        }
-        taken
-    };
-    match idle {
+    // Use a fixed shard (0) for taking lists - any shard works since we
+    // just need an available list. The list's address determines its shard
+    // when given back.
+    let mut idle = idle_lock(0);
+    let taken = idle.0.pop();
+    if let Some(Idle(_, bytes)) = &taken {
+        idle.1 -= bytes;
+    }
+    match taken {
         Some(Idle(list, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
@@ -273,14 +293,16 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        // Use the host list's address to determine the shard for recycling.
+        let host_addr = std::ptr::from_ref(&host) as usize;
+        let mut idle = idle_lock(host_addr);
+        if !ran.contains(&i) || idle.0.len() >= IDLE_MOST.0 {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
