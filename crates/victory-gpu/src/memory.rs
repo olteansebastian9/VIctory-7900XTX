@@ -476,8 +476,8 @@ impl Memory {
         }
         // Execute brings without lock
         if !all_work.is_empty() {
-            self.bring_execute(&all_work);
-            self.bring_finish(all_work);
+            let changed = self.bring_execute(&all_work);
+            self.bring_finish(changed);
         }
     }
 
@@ -524,8 +524,8 @@ impl Memory {
         if work.is_empty() {
             return;
         }
-        self.bring_execute(&work);
-        self.bring_finish(work);
+        let changed = self.bring_execute(&work);
+        self.bring_finish(changed);
     }
 
     /// Prepares the bring operation: collects pages that need copying.
@@ -565,8 +565,10 @@ impl Memory {
     }
 
     /// Executes the CPU-to-GPU copies. Called without the main lock.
-    fn bring_execute(&self, work: &[BringWork]) {
+    /// Returns the total changed dwords for stats.
+    fn bring_execute(&self, work: &[BringWork]) -> u64 {
         let mut title = [0u8; PIECE];
+        let mut changed = 0u64;
         for w in work {
             for piece in (0..PAGE as usize).step_by(PIECE) {
                 let from = (w.page * PAGE) as usize + piece;
@@ -574,26 +576,18 @@ impl Memory {
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours.
                 let ours = unsafe { std::slice::from_raw_parts_mut((w.held_at + piece) as *mut u8, PIECE) };
-                // Note: stats.changed updated in bring_finish
-                let _ = merge(&title, ours, w.never);
+                changed += merge(&title, ours, w.never) as u64 * 4;
             }
             if w.never {
                 w.shadow.resend(w.base, w.base + PAGE as usize);
             }
         }
+        changed
     }
 
     /// Finishes the bring operation: updates stats. Called under the main lock.
-    fn bring_finish(&mut self, work: Vec<BringWork>) {
-        for w in work {
-            let mut title = [0u8; PIECE];
-            for piece in (0..PAGE as usize).step_by(PIECE) {
-                let from = (w.page * PAGE) as usize + piece;
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
-                let ours = unsafe { std::slice::from_raw_parts_mut((w.held_at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, w.never) as u64 * 4;
-            }
-        }
+    fn bring_finish(&mut self, changed: u64) {
+        self.stats.changed += changed;
         // micros tracked in caller
     }
 
