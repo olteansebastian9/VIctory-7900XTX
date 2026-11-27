@@ -3,8 +3,14 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
+
+/// Locks a static mutex, handling poisoning.
+fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
@@ -58,13 +64,64 @@ enum Held {
     Signal(usize, u64),
 }
 
-/// The queues that hold something (their addresses).
+/// The queues that hold something (their addresses), sharded to reduce
+/// contention. Each shard has its own mutex.
 #[cfg(windows)]
-static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+const WAITING_SHARDS: usize = 8;
+#[cfg(windows)]
+static WAITING: [Mutex<Vec<usize>>; WAITING_SHARDS] = {
+    const EMPTY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    [EMPTY; WAITING_SHARDS]
+};
 
+/// Returns the shard index for a queue address.
 #[cfg(windows)]
-fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+fn waiting_shard(addr: usize) -> usize {
+    addr & (WAITING_SHARDS - 1)
+}
+
+/// Locks the shard for a queue address.
+#[cfg(windows)]
+fn waiting_lock(addr: usize) -> std::sync::MutexGuard<'static, Vec<usize>> {
+    WAITING[waiting_shard(addr)].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Iterates over all waiting queues across all shards.
+#[cfg(windows)]
+fn waiting_iter() -> impl Iterator<Item = usize> {
+    WAITING.iter().flat_map(|shard| {
+        shard.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    })
+}
+
+/// Removes a queue from its shard.
+#[cfg(windows)]
+fn waiting_remove(addr: usize) {
+    let mut shard = waiting_lock(addr);
+    shard.retain(|&q| q != addr);
+}
+
+/// Adds a queue to its shard if not already present.
+#[cfg(windows)]
+fn waiting_add(addr: usize) {
+    let mut shard = waiting_lock(addr);
+    if !shard.contains(&addr) {
+        shard.push(addr);
+    }
+}
+
+/// Checks if any shard has waiting queues.
+#[cfg(windows)]
+fn waiting_any() -> bool {
+    WAITING.iter().any(|shard| {
+        shard.lock().unwrap_or_else(|e| e.into_inner()).is_empty() == false
+    })
+}
+
+/// Clears all waiting queues (for queue release).
+#[cfg(windows)]
+fn waiting_clear_addr(addr: usize) {
+    waiting_remove(addr);
 }
 
 /// Whether queues wait for fences. `VICTORY_QUEUE_WAIT=0`: they do not,
@@ -196,10 +253,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push(Held::Run(taken, order));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        waiting_add(this as usize);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -278,10 +332,7 @@ fn submit_split(this: This, lists: &[This]) {
             from = to;
         }
         lock(&queue(this).held).extend(pieces);
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        waiting_add(this as usize);
     }
     // What ran may be what another queue waits for, and what was just held
     // may be free to run already.
@@ -317,13 +368,13 @@ pub(crate) fn release_held(all: bool) {
     }
     // One caller at a time, so a queue's submissions keep their order.
     static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    if lock(&WAITING).is_empty() {
+    if !waiting_any() {
         return;
     }
     let _looking = crate::timeline::span("looking at what queues hold");
     let _one = lock(&RELEASING);
     loop {
-        let queues = lock(&WAITING).clone();
+        let queues = waiting_iter();
         let mut moved = false;
         for q in queues {
             // SAFETY: a live queue: one released is taken off the list.
@@ -423,7 +474,7 @@ pub(crate) fn release_held(all: bool) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                waiting_remove(q);
             }
         }
         if !moved {
@@ -558,7 +609,7 @@ extern "system" fn release(this: This) -> u32 {
     let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
     if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
+        waiting_remove(this as usize);
     }
     left
 }
@@ -598,10 +649,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                     tracing::info!(kind = queue(this).kind, ?unmet, "a submission is held for a memory value");
                 }
                 lock(&queue(this).held).extend(unmet.into_iter().map(Held::Value));
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
+                waiting_add(this as usize);
             }
         }
         let kept = hold(this, || {
@@ -742,12 +790,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
         }
         if behind && waits() {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            waiting_add(this as usize);
             // The fence may have got there meanwhile.
             release_held(false);
         }
