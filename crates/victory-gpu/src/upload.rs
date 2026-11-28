@@ -20,13 +20,36 @@ const BLOCK: usize = 64 << 10;
 /// An arena's size, if one request does not need more.
 const ARENA: usize = 4 << 20;
 
+/// What a block of an arena belongs to: the allocation's first block and
+/// its blocks, so that [`block`] gives exactly that allocation (AnyXboxX
+/// #451, Lewandox). No blocks: free.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Slot {
+    first: u32,
+    count: u32,
+}
+
+impl Slot {
+    const FREE: Slot = Slot { first: 0, count: 0 };
+
+    fn is_free(self) -> bool {
+        self.count == 0
+    }
+}
+
 struct Arena {
     at: usize,
-    /// Per block whether it is handed out.
-    taken: Vec<bool>,
+    /// Per block, the allocation holding it.
+    slots: Vec<Slot>,
+    /// Blocks free, so that a full arena is passed over at once.
+    free: usize,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
+/// Held while an arena is made (outside [`ARENAS`]): requests that find no
+/// room wait here and then look again, so parallel first requests share
+/// one arena.
+static ARENA_GROW: Mutex<()> = Mutex::new(());
 
 /// Upload memory of one request, zeroed, given back when dropped.
 pub(crate) struct Upload(Kind);
@@ -43,15 +66,28 @@ fn low() -> bool {
 }
 
 /// The first place of `n` free blocks side by side.
-fn gap(taken: &[bool], n: usize) -> Option<usize> {
+fn gap(slots: &[Slot], n: usize) -> Option<usize> {
     let mut free = 0;
-    for (i, &t) in taken.iter().enumerate() {
-        free = if t { 0 } else { free + 1 };
+    for (i, slot) in slots.iter().enumerate() {
+        free = if slot.is_free() { free + 1 } else { 0 };
         if free == n {
             return Some(i + 1 - n);
         }
     }
     None
+}
+
+/// Takes `n` free blocks side by side in an arena with room: their address.
+fn take(arenas: &mut [Arena], n: usize, count: u32) -> Option<usize> {
+    arenas.iter_mut().find_map(|arena| {
+        if arena.free < n {
+            return None;
+        }
+        let first = gap(&arena.slots, n)?;
+        arena.slots[first..first + n].fill(Slot { first: u32::try_from(first).ok()?, count });
+        arena.free -= n;
+        Some(arena.at + first * BLOCK)
+    })
 }
 
 /// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
@@ -93,24 +129,33 @@ impl Upload {
             return Some(Upload(Kind::Heap(vec![0; len])));
         }
         let n = len.max(1).div_ceil(BLOCK);
-        let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.taken, n)?)));
-        let (a, first) = match found {
-            Some(place) => place,
-            None => {
-                let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
-                crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
-                tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
-                (arenas.len() - 1, 0)
-            }
+        let count = u32::try_from(n).ok()?;
+        // Blocks used before are zeroed outside the lock (they are this
+        // request's alone once taken).
+        let zeroed = |at: usize| {
+            // SAFETY: the blocks are the arena's and this request's now.
+            unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+            Some(Upload(Kind::Low(at, len)))
         };
-        let arena = &mut arenas[a];
-        arena.taken[first..first + n].fill(true);
-        let at = arena.at + first * BLOCK;
-        // SAFETY: the blocks are the arena's and nobody else's now.
-        unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+        if let Some(at) = take(&mut ARENAS.lock().unwrap_or_else(|e| e.into_inner()), n, count) {
+            return zeroed(at);
+        }
+        // A new arena: made and registered outside the arenas' lock (no
+        // nesting with the host copies' table), one at a time.
+        let _grow = ARENA_GROW.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = take(&mut ARENAS.lock().unwrap_or_else(|e| e.into_inner()), n, count) {
+            return zeroed(at);
+        }
+        let blocks = n.max(ARENA / BLOCK);
+        let bytes = blocks.checked_mul(BLOCK)?;
+        let at = reserve(bytes)?;
+        crate::shadow::register(at, at as u64, bytes as u64);
+        tracing::info!(at = format_args!("{at:#x}"), bytes, "memory for lists' uploads, where shaders reach it by address");
+        let mut slots = vec![Slot::FREE; blocks];
+        slots[..n].fill(Slot { first: 0, count });
+        ARENAS.lock().unwrap_or_else(|e| e.into_inner()).push(Arena { at, slots, free: blocks - n });
+        // Fresh committed memory is zero already: not written, so its
+        // write watch stays clean.
         Some(Upload(Kind::Low(at, len)))
     }
 
@@ -126,21 +171,23 @@ impl Drop for Upload {
     fn drop(&mut self) {
         let Kind::Low(at, len) = self.0 else { return };
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
-            let first = (at - arena.at) / BLOCK;
-            arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
+        if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.slots.len() * BLOCK).contains(&at)) {
+            let (first, n) = ((at - arena.at) / BLOCK, len.max(1).div_ceil(BLOCK));
+            arena.slots[first..first + n].fill(Slot::FREE);
+            arena.free += n;
         }
     }
 }
 
-/// The block handed out that holds `address`: its start and bytes (whole
-/// [`BLOCK`]s).
+/// The allocation handed out that holds `address`: its start and bytes
+/// (whole [`BLOCK`]s). Counting the taken blocks from `address` on, as
+/// before, ran into the next allocations (other lists' uploads) and gave a
+/// later block of an allocation as its start (AnyXboxX #451, Lewandox).
 pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
     let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-    let arena = arenas.iter().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&address))?;
-    let first = (address - arena.at) / BLOCK;
-    let n = arena.taken[first..].iter().take_while(|t| **t).count();
-    (n > 0).then_some((arena.at + first * BLOCK, n * BLOCK))
+    let arena = arenas.iter().find(|a| (a.at..a.at + a.slots.len() * BLOCK).contains(&address))?;
+    let slot = arena.slots[(address - arena.at) / BLOCK];
+    (!slot.is_free()).then_some((arena.at + slot.first as usize * BLOCK, slot.count as usize * BLOCK))
 }
 
 #[cfg(test)]
@@ -171,8 +218,24 @@ mod tests {
 
     #[test]
     fn a_gap_is_blocks_side_by_side() {
-        assert_eq!(gap(&[true, false, true, false, false, true], 1), Some(1));
-        assert_eq!(gap(&[true, false, true, false, false, true], 2), Some(3));
-        assert_eq!(gap(&[true, false, true, false, false, true], 3), None);
+        let (t, f) = (Slot { first: 0, count: 1 }, Slot::FREE);
+        assert_eq!(gap(&[t, f, t, f, f, t], 1), Some(1));
+        assert_eq!(gap(&[t, f, t, f, f, t], 2), Some(3));
+        assert_eq!(gap(&[t, f, t, f, f, t], 3), None);
+    }
+
+    #[test]
+    fn an_address_gives_its_own_allocation_only() {
+        let mut a = Upload::new(128).unwrap();
+        let mut b = Upload::new(BLOCK + 128).unwrap();
+        let mut c = Upload::new(128).unwrap();
+        let (pa, pb, pc) = (a.start() as usize, b.start() as usize, c.start() as usize);
+        assert_eq!(block(pa + 64), Some((pa, BLOCK)));
+        assert_eq!(block(pb), Some((pb, 2 * BLOCK)));
+        assert_eq!(block(pb + BLOCK + 32), Some((pb, 2 * BLOCK)), "a later block gives the start");
+        assert_eq!(block(pc), Some((pc, BLOCK)));
+        drop(b);
+        assert_eq!(block(pb + BLOCK), None);
+        assert_eq!((block(pa), block(pc)), (Some((pa, BLOCK)), Some((pc, BLOCK))));
     }
 }

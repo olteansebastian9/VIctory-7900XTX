@@ -199,9 +199,15 @@ impl<'a> Lower<'a> {
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
-        // Kinds 6 and 7 (an instance, a procedural primitive): not known
-        // what the console returns; the title's programs do not read it.
-        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        // Kinds 6 and 7 (an instance, a procedural primitive): a miss, or
+        // with `VICTORY_RT_NODE_ONES=1` all ones as the hardware answers
+        // (AMD GPURT: "User defined node. HW returns -1"; a traversal tells
+        // such a node by it and handles it itself).
+        let other = if crate::emit::rt_node_ones() {
+            [u32::MAX; 4].map(|v| self.s.m.i32(v))
+        } else {
+            bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
+        };
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);
         for k in 0..4 {

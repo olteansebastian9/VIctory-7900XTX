@@ -149,6 +149,16 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// Whether a node test of an instance or a procedural node (kinds 6 and 7)
+/// answers all ones in its four dwords, as the hardware does (AMD GPURT
+/// IntersectCommon.hlsl: "User defined node. HW returns -1"), instead of a
+/// miss (`VICTORY_RT_NODE_ONES=1`, off by default). Part of the translation:
+/// the shader cache keys on it. After fxceless/victory-fork 9a9091d18.
+pub fn rt_node_ones() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NODE_ONES").is_some_and(|v| v == "1"))
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.

@@ -8868,6 +8868,20 @@ impl Meter {
                         per_frame(6) / 1e3
                     );
                 }
+                if let Some(w) = crate::shadow::window_card_stats() {
+                    tracing::info!(
+                        "windows outside buffers on the card (VICTORY_CARD_WINDOWS_MB, line {}%): {} MB alive; since the \
+                         start {} placed {} MB, {} turned down for room {} MB, {} for the cap {} MB",
+                        std::env::var("VICTORY_CARD_WINDOWS_LINE").unwrap_or_else(|_| "80".into()),
+                        w[6] >> 20,
+                        w[0],
+                        w[1] >> 20,
+                        w[2],
+                        w[3] >> 20,
+                        w[4],
+                        w[5] >> 20
+                    );
+                }
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
