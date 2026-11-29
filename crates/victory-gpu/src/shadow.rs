@@ -101,7 +101,7 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    place: Option<crate::inplace::InPlace>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -516,20 +516,42 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
-/// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
-/// only writes them, as no shader is declared to write a window; if one were,
-/// its snapshot and compare would read through the bus, right but slow. In a
-/// captured frame the lists take 26 ms of the card instead of 29, the frame 32
-/// instead of 36; filling them costs the CPU what it did.
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 6144,
+/// the default): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side in
+/// the PC's memory, no copy to send and no list of changes, unlike
+/// [`window_card_most`]. The CPU only writes them, as no shader is declared
+/// to write a window; if one were, its snapshot and compare would read
+/// through the bus, right but slow. In a captured frame the lists take 26 ms
+/// of the card instead of 29, the frame 32 instead of 36; filling them costs
+/// the CPU what it did.
 ///
-/// Windows go there while a fifth of the card's budget is free, as with
-/// [`window_room_for`], which this comes before.
+/// Windows go there while the card's own budget has room under
+/// [`window_mapped_line`], as with [`window_room_for`], which this comes
+/// before. 6 GiB by default: a window that cannot be in place (view memory
+/// scattered over sections, say) then costs no host memory at all, and the
+/// intro cutscene's streaming spike once starved the PC's memory (93-98%
+/// load, a frame past the title's watchdog) with the host shared buffers
+/// such windows used to make.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(6144) << 20
+    })
+}
+
+/// The share of the card's own budget, in percent, under which a window may
+/// still be mapped on the card (`VICTORY_WINDOWS_BAR_LINE`; 90 by default).
+/// The cutscene's streaming spike stands past 80 % with the game's own
+/// allocations, which is what kept windows off the card when this line was
+/// fixed at 80.
+fn window_mapped_line() -> u64 {
+    static LINE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LINE.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_BAR_LINE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| (1..=100).contains(&v))
+            .unwrap_or(90)
     })
 }
 
@@ -545,7 +567,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * window_mapped_line()
     {
         return None;
     }
@@ -1837,6 +1859,10 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
+    if let Some(cap) = scan_prefault_cap() {
+        let ranges: Vec<(u64, u64)> = snaps.iter().map(|&(src, _, len)| (src as u64, len as u64)).collect();
+        prefault_many(&ranges, Some(cap));
+    }
     wide(copy_jobs(snaps));
 }
 
@@ -1880,7 +1906,7 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
 /// not yet done), the 64 KiB pieces that differ from the snapshot, as
 /// [`Shadow::copy_back_with`] takes them; found on several threads.
 pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
-    let scans = work
+    let scans: Vec<(usize, usize, usize, usize, usize)> = work
         .iter()
         .map(|(shadow, address, end)| {
             let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
@@ -1892,6 +1918,15 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             }
         })
         .collect();
+    if let Some(cap) = scan_prefault_cap() {
+        let ranges: Vec<(u64, u64)> = scans
+            .iter()
+            .filter(|s| s.0 != 0)
+            .flat_map(|&(data, before, _, from, to)| [(data + from, to - from), (before + from, to - from)])
+            .map(|(a, l)| (a as u64, l as u64))
+            .collect();
+        prefault_many(&ranges, Some(cap));
+    }
     find_pieces(scans)
 }
 
@@ -2014,6 +2049,16 @@ mod wide_tests {
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The prefault cap is the ask under the cap, the cap over it, and 0 off.
+    #[test]
+    fn prefault_len_caps_at_the_switch() {
+        use super::prefault_with;
+        assert_eq!(prefault_with(100, 1 << 20), 100);
+        assert_eq!(prefault_with(5 << 20, 1 << 20), 1 << 20);
+        assert_eq!(prefault_with(5 << 20, 0), 0);
+        assert_eq!(prefault_with(5 << 20, u64::MAX), 5 << 20);
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.
@@ -3171,12 +3216,18 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let avail = crate::host::available_physical_ram();
+        let idle_ms = crate::host::ram_idle_ms(avail);
+        // Under memory pressure the idle age is dropped: a streaming spike
+        // must not accumulate gigabytes of host copies while RAM is at the
+        // wall (the cutscene's commit storm stalled a frame past the title's
+        // watchdog).
+        let pressured = avail.is_some_and(|a| a < 2 << 30);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && (pressured || crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES))
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
@@ -3281,7 +3332,7 @@ impl Shadow {
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+        address - self.start + self.place.as_ref().map_or(0, |place| place.bias)
     }
 
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
@@ -3297,7 +3348,7 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        shadow.place = Some(crate::inplace::InPlace::new(placed.heap, placed.bias, placed.view));
         shadow
     }
 
@@ -3657,6 +3708,10 @@ impl Shadow {
     /// when the range is big.
     fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
         let (start, data) = (self.start as usize, self.data as usize);
+        if let Some(cap) = scan_prefault_cap() {
+            let len = (to - from) as u64;
+            prefault_many(&[(data as u64 + from as u64, len), (before.as_ptr() as u64, len)], Some(cap));
+        }
         let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
             let mut found = Vec::new();
             let mut at = a;
@@ -5366,6 +5421,90 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// `VICTORY_PREFAULT_MB` (default 4096), 0 off; per copy at most this much,
+/// in bytes, without wrapping.
+fn prefault_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_PREFAULT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4096)
+            .checked_mul(1 << 20)
+            .unwrap_or(u64::MAX)
+    })
+}
+
+fn prefault_with(len: u64, cap: u64) -> u64 {
+    if cap == 0 { 0 } else { len.min(cap) }
+}
+
+fn prefault_len(len: u64) -> u64 {
+    prefault_with(len, prefault_cap())
+}
+
+/// PrefetchVirtualMemory on `[start, start + len)` of title memory, so the
+/// frame-time copies do not fault it in one page at a time (page file under
+/// memory pressure). Reads into standby only; commits nothing.
+fn prefault(start: u64, len: u64) {
+    let len = prefault_len(len);
+    if len == 0 {
+        return;
+    }
+    unsafe {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let entry = WIN32_MEMORY_RANGE_ENTRY {
+            VirtualAddress: start as *mut _,
+            NumberOfBytes: len as usize,
+        };
+        let _ = PrefetchVirtualMemory(GetCurrentProcess() as HANDLE, 1, &entry, 0);
+    }
+}
+
+/// `VICTORY_SCAN_PREFAULT` (on unless `0`): [`find_all`], [`take_snapshots`]
+/// and [`Shadow::differing`] prefetch what they are about to read, at most
+/// `VICTORY_SCAN_PREFAULT_MB` (default 4096, 0 off) bytes per call.
+fn scan_prefault_cap() -> Option<u64> {
+    static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_SCAN_PREFAULT").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let mb = std::env::var("VICTORY_SCAN_PREFAULT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4096);
+        (mb > 0).then(|| mb.checked_mul(1 << 20).unwrap_or(u64::MAX))
+    })
+}
+
+/// PrefetchVirtualMemory on many ranges in one call, at most `cap` bytes.
+fn prefault_many(ranges: &[(u64, u64)], cap: Option<u64>) {
+    use windows_sys::Win32::System::Memory::WIN32_MEMORY_RANGE_ENTRY;
+    let Some(cap) = cap else { return };
+    let mut entries: Vec<WIN32_MEMORY_RANGE_ENTRY> = Vec::new();
+    let mut bytes = 0u64;
+    for &(start, len) in ranges {
+        if len == 0 || bytes >= cap {
+            continue;
+        }
+        let len = len.min(cap - bytes);
+        entries.push(WIN32_MEMORY_RANGE_ENTRY { VirtualAddress: start as *mut _, NumberOfBytes: len as usize });
+        bytes += len;
+    }
+    if entries.is_empty() {
+        return;
+    }
+    unsafe {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Memory::PrefetchVirtualMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let _ = PrefetchVirtualMemory(GetCurrentProcess() as HANDLE, entries.len(), entries.as_ptr(), 0);
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -5412,13 +5551,19 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
+        // View memory that is one run of one section is placed in place
+        // even when big: a card copy still commits a whole host staging
+        // buffer beside it, and the intro cutscene's streaming spike
+        // starved the PC's memory with those (98% load, a ~34 s frame,
+        // the title's watchdog's crash).
+        let view = matches!(crate::inplace::cover(key.0 as usize, len as usize), crate::inplace::Cover::Run(..));
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        if (!big || view) && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -5468,6 +5613,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         if shadow.card.is_some() {
             register_carded(&shadow);
         }
+        prefault(key.0, len);
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
@@ -5482,17 +5628,23 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// [`window`] cuts the windows of asks that give a length on a finer grid.
 const WINDOW: u64 = 4 << 20;
 
-/// The grid the windows of asks with a length are cut on, in bytes: 4 MiB
-/// unless `VICTORY_WINDOW_KB` names a smaller power of two (64 at least).
+/// The grid the windows of asks with a length are cut on, in bytes: 64 KiB
+/// unless `VICTORY_WINDOW_KB` names another power of two (64 KiB to 4 MiB).
 /// A window is the PC's memory, all of it, however little of it is read:
 /// 803 windows held 3.3 GB in run 60's gameplay, and all that was ever
-/// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
-/// window ends nearer to what is read. An ask without a length keeps the
-/// 4 MiB grid whatever is set: a root view reads from its address to its
-/// window's end, and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
-/// window counts has shown what the finer grids give; the same memory
-/// asked for with different ranges then lies in more than one window.
+/// asked for in them lay within 1.6 GB; in the intro cutscene's streaming
+/// spike 560 windows held 2.5 GB in one 30 s frame, and committing them
+/// starved the PC's memory (98% load) until the title's watchdog crashed
+/// the frame. On the 64 KiB grid a window ends nearer to what is read,
+/// and — what the cutscene needs — a window that lies inside one run of
+/// one section can be placed in place at all: on coarser grids the cell
+/// straddles a view boundary and is turned down, so every refresh of it
+/// copies the title's pages, at page-file speed while the PC is at 96%
+/// load, which is what pushed frames past the title's watchdog.
+/// An ask without a length keeps the 4 MiB grid whatever is set: a root
+/// view reads from its address to its window's end, and mesh streams
+/// bound that way reach megabytes. The same memory asked for with
+/// different ranges then lies in more than one window.
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
@@ -5502,11 +5654,11 @@ fn window() -> u64 {
 }
 
 /// The window grid in bytes for a setting in KiB: a power of two from
-/// 64 KiB to 4 MiB, 4 MiB for anything else.
+/// 64 KiB to 4 MiB, 64 KiB unset or for anything else.
 fn grid(kb: Option<u64>) -> u64 {
     match kb {
         Some(kb) if kb.is_power_of_two() && (64..=4096).contains(&kb) => kb << 10,
-        _ => WINDOW,
+        _ => 64 << 10,
     }
 }
 
@@ -5742,6 +5894,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.window = true;
         shadow.mapped = true;
         let shadow = Arc::new(shadow);
+        prefault(start, len);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
@@ -5777,6 +5930,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.window = true;
     shadow.card = card;
     let shadow = Arc::new(shadow);
+    prefault(start, len);
     if shadow.card.is_some() {
         register_carded(&shadow);
     }
@@ -5973,17 +6127,17 @@ mod window_tests {
         assert_eq!(longest_tail(with_whole.into_iter(), ask, ask + 1), Some((cell, WINDOW)));
     }
 
-    /// The setting takes powers of two from 64 KiB to 4 MiB; anything else
-    /// leaves the grid as it was.
+    /// The setting takes powers of two from 64 KiB to 4 MiB; unset or
+    /// anything else leaves the 64 KiB default.
     #[test]
     fn the_grid_is_a_power_of_two_or_the_default() {
-        assert_eq!(grid(None), WINDOW);
+        assert_eq!(grid(None), 64 << 10);
         assert_eq!(grid(Some(4096)), WINDOW);
         assert_eq!(grid(Some(1024)), 1 << 20);
         assert_eq!(grid(Some(256)), 256 << 10);
         assert_eq!(grid(Some(64)), 64 << 10);
         for bad in [0, 32, 100, 1000, 8192] {
-            assert_eq!(grid(Some(bad)), WINDOW, "{bad}");
+            assert_eq!(grid(Some(bad)), 64 << 10, "{bad}");
         }
     }
 

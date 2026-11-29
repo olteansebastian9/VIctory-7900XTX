@@ -2109,17 +2109,18 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
 
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
-/// once (`VICTORY_CARD_REHASH_RUNS=1`; off by default), and not in a pass
-/// per range sent up.
+/// once (`VICTORY_CARD_REHASH_RUNS=0` turns that off; on by default), and
+/// not in a pass per range sent up.
 ///
 /// These passes are ours, they run on the card before every submission's
 /// lists: a pass takes the time of one piece however few its pieces are.
-/// Run 102 sent up 514 ranges a frame: 514 such passes. The same pieces are hashed either way;
-/// a piece hashed when it need not be, or not hashed when it should, costs
-/// a fetch that finds nothing and loses no shader write.
+/// Run 102 sent up 514 ranges a frame: 514 such passes; the cutscene run 4
+/// sent 175 ranges and made 169 passes a frame. The same pieces are hashed
+/// either way; a piece hashed when it need not be, or not hashed when it
+/// should, costs a fetch that finds nothing and loses no shader write.
 fn rehash_runs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
@@ -3280,6 +3281,9 @@ fn late_helper() {
         let Some(target) = target else {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
             land();
+            if helper_bury() {
+                bury(FINISHED.load(Ordering::Acquire));
+            }
             helping.next("helper: looking at what queues hold");
             crate::queue::release_held(false);
             continue;
@@ -3308,14 +3312,25 @@ fn late_helper() {
     }
 }
 
+/// Whether the thread that settles flights ([`late_helper`]) runs.
+static HELPER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_BURY_HELPER` (on unless `0`): [`late_helper`] drops what
+/// [`retire`] queued, not the thread that lands flights ([`relay_land`]).
+fn helper_bury() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_HELPER").is_none_or(|v| v != "0"))
+}
+
 /// Starts the threads of [`late`], once: the one that settles flights when
 /// the card has run them and looks at what queues hold, and with [`relay`]
 /// the one that lands flights.
 fn late_threads() {
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("victory-late-wait".into()).spawn(late_helper) {
-            tracing::warn!(error = %e, "no thread to settle submissions sent ahead: they are settled by the calls that follow");
+        match std::thread::Builder::new().name("victory-late-wait".into()).spawn(late_helper) {
+            Ok(_) => HELPER_UP.store(true, Ordering::Release),
+            Err(e) => tracing::warn!(error = %e, "no thread to settle submissions sent ahead: they are settled by the calls that follow"),
         }
         tracing::info!(
             most = late_most(),
@@ -4971,7 +4986,9 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            bury(last);
+            if !helper_bury() || !HELPER_UP.load(Ordering::Acquire) {
+                bury(last);
+            }
         }
         stage.next("landing: the rest");
         self.log_messages();
@@ -8722,7 +8739,7 @@ impl Meter {
                 if passes + compares > 0.0 {
                     tracing::info!(
                         "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                         ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
+                         ranges were sent up (VICTORY_CARD_REHASH_RUNS=0 turns joined runs off: now {}), {compares:.0} compare passes",
                         if rehash_runs() { "on" } else { "off" }
                     );
                 }

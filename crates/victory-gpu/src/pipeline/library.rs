@@ -773,10 +773,37 @@ pub(crate) fn wanted_early(key: &str) -> bool {
 
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
-    let mut used = used();
-    let set = used.get_or_insert_with(HashSet::new);
-    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
+    let added = {
+        let mut used = used();
+        let set = used.get_or_insert_with(HashSet::new);
+        set.len() < EARLY_MAX && set.insert(key.to_owned())
+    };
+    if added {
         USED_CHANGED.store(true, Ordering::Relaxed);
+        maybe_flush_early();
+    }
+}
+
+/// `VICTORY_EARLY_FLUSH_N` (default 256, 0 off): the early list is written
+/// when this many keys were noted since the last write, so a run cut short
+/// still teaches the next one.
+fn early_flush_n() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_EARLY_FLUSH_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256))
+}
+
+fn maybe_flush_early() {
+    use std::sync::atomic::AtomicUsize;
+    static SINCE: AtomicUsize = AtomicUsize::new(0);
+    let every = early_flush_n();
+    if every == 0 || SINCE.fetch_add(1, Ordering::Relaxed) + 1 < every {
+        return;
+    }
+    SINCE.store(0, Ordering::Relaxed);
+    let Some(dir) = DIR.get() else { return };
+    let keys: Vec<String> = used().iter().flatten().cloned().collect();
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| write_atomically(&dir.join(EARLY_FILE), keys.join("\n").as_bytes())) {
+        tracing::warn!(error = %e, "early pipeline list not saved");
     }
 }
 

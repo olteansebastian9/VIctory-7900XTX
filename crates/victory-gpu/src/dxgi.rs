@@ -227,31 +227,50 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
+/// A `WxH` mode as `VICTORY_DISPLAY_MODE` spells it, if it is a sane one.
+fn parse_mode(value: &str) -> Option<(u32, u32)> {
+    let (w, h) = value.trim().split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    (640..=7680).contains(&w).then_some(())?;
+    (360..=4320).contains(&h).then_some((w, h))
+}
+
+/// The host display's current mode (the primary display's settings), if the
+/// call answers and the size is sane.
+fn host_mode() -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    // SAFETY: a null name asks for the primary display's current settings;
+    // `mode` is a whole DEVMODEW the call fills.
+    let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+    if !unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool() {
+        return None;
+    }
+    let size = (mode.dmPelsWidth, mode.dmPelsHeight);
+    parse_mode(&format!("{}x{}", size.0, size.1))
+}
+
 /// The size of the display the console reports: `VICTORY_DISPLAY_MODE=WxH`
 /// if set (as a console reports the television it is plugged into: a
-/// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
-/// shortcut: not yet the host display's own size by default; make it so
-/// once a title is seen to render for the mode it is given.
+/// Series X on a 1080p set lists a 1080p mode), else the host display's
+/// own current mode, else 3840x2160. The title renders for the mode it is
+/// given — it presented 3840x2160 back buffers when told 4K, and on a
+/// 12 GB card the cutscene's ~2400 draws at 4K took the card ~11 s a
+/// frame — so a smaller mode means fewer pixels drawn every frame, and
+/// the presented image is scaled to the window anyway.
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let asked = std::env::var("VICTORY_DISPLAY_MODE").ok().and_then(|v| {
-            let (w, h) = v.trim().split_once(['x', 'X'])?;
-            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-        });
-        let size = match asked {
-            Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
-            _ => (3840, 2160),
-        };
+        let asked = std::env::var("VICTORY_DISPLAY_MODE").ok().and_then(|v| parse_mode(&v));
+        let size = asked.or_else(host_mode).unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display mode reported to the title");
         size
     })
 }
 
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
-/// a title paces by them.
+/// The console's mode list: one mode at 60 Hz, sized by [`display_size`]
+/// (the title looks for a 120 Hz one to allow 120 Hz frame intervals).
+/// shortcut: a fixed 60 Hz rate, not the host display's; report the host's
+/// rates if a title paces by them.
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -358,6 +377,36 @@ mod tests {
             let mut out = object as This;
             assert_eq!(enumerate(object, 1, &mut out), NOT_FOUND, "{method}");
             assert!(out.is_null(), "{method} left a stale output pointer");
+        }
+    }
+
+    /// `VICTORY_DISPLAY_MODE` spellings: `WxH` and `wXh` parse, sizes outside
+    /// a console's range do not.
+    #[test]
+    fn display_mode_parses_only_sane_sizes() {
+        assert_eq!(parse_mode("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_mode(" 1280X720 "), Some((1280, 720)));
+        assert_eq!(parse_mode("3840x2160"), Some((3840, 2160)));
+        assert_eq!(parse_mode("640x360"), Some((640, 360)));
+        assert_eq!(parse_mode("7680x4320"), Some((7680, 4320)));
+        assert_eq!(parse_mode("639x360"), None);
+        assert_eq!(parse_mode("640x359"), None);
+        assert_eq!(parse_mode("7681x4320"), None);
+        assert_eq!(parse_mode("640x4321"), None);
+        assert_eq!(parse_mode("1920"), None);
+        assert_eq!(parse_mode("axb"), None);
+        assert_eq!(parse_mode(""), None);
+    }
+
+    /// Without `VICTORY_DISPLAY_MODE`, the reported mode is the host
+    /// display's own when the call answers (and sane), else 4K.
+    #[test]
+    fn display_size_falls_back_to_the_host_mode_then_4k() {
+        // The env var is process-wide and cached, so only the no-var shape is
+        // checked here: it must be a sane size.
+        if std::env::var_os("VICTORY_DISPLAY_MODE").is_none() {
+            let (w, h) = display_size();
+            assert!((640..=7680).contains(&w) && (360..=4320).contains(&h), "{w}x{h}");
         }
     }
 }
