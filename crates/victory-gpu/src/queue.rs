@@ -692,12 +692,39 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
 }
 
-/// The start of a present plane: frame token, then the plane's resources.
+/// One plane of a `PresentX` call (`D3D12XBOX_PRESENT_PLANE_PARAMETERS`,
+/// 0x48 bytes): frame token, resource array, view rects, color space,
+/// extended descriptors, and plane flags. Only the token, the resource
+/// count and the resource array are read; the rest is layout.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+    _rest: [u64; 6],
+}
+const _: () = assert!(std::mem::size_of::<Plane>() == 0x48);
+
+/// The first resource of each of the `planes` planes of a `PresentX` call,
+/// up to 8 of them. Empty planes (no resources) are skipped.
+#[cfg(windows)]
+fn plane_resources(planes: u32, plane_parameters: *const Plane) -> Vec<This> {
+    if planes == 0 || plane_parameters.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes `planes` plane descriptions.
+    let slice = unsafe { std::slice::from_raw_parts(plane_parameters, (planes.min(8)) as usize) };
+    slice
+        .iter()
+        .filter_map(|plane| {
+            if plane.count > 0 && !plane.resources.is_null() {
+                // SAFETY: the plane lists `count` resources.
+                Some(unsafe { *plane.resources })
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -970,51 +997,54 @@ extern "system" fn present(
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;
-        let texture = if planes > 0
-            // SAFETY: the title passes `planes` plane descriptions.
-            && let Some(plane) = unsafe { plane_parameters.as_ref() }
-            && plane.count > 0
-            && !plane.resources.is_null()
-        {
-            // SAFETY: the plane lists `count` resources.
-            let resource = unsafe { *plane.resources };
-            // The state the lists recorded so far leave it in (the next
-            // frame's, recorded before this is shown, go on from there).
-            crate::resource::host_copy(resource).map(|copy| {
-                let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
-                crate::resource::host_transition(resource, state);
-                // (Lists not translated yet leave it in no state yet: the
-                // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
-                (resource as usize, copy, state)
+        // Every plane's first resource, with the host copy to show it from.
+        let resources = plane_resources(planes, plane_parameters);
+        let textures: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)> = resources
+            .iter()
+            .filter_map(|&resource| {
+                // The state the lists recorded so far leave it in (the next
+                // frame's, recorded before this is shown, go on from there).
+                crate::resource::host_copy(resource).map(|copy| {
+                    let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
+                    crate::resource::host_transition(resource, state);
+                    // (Lists not translated yet leave it in no state yet: the
+                    // one it is in when its turn in the line comes.)
+                    let state = if crate::list::thin::wanted() { u32::MAX } else { state };
+                    (copy, state)
+                })
             })
-        } else {
-            None
-        };
-        let resource = texture.as_ref().map_or(0, |t| t.0);
-        behind::present(this, texture.map(|(_, copy, state)| (copy, state)), Shown { frame, resource });
+            .collect();
+        let resource = resources.first().map_or(0, |&r| r as usize);
+        behind::present(this, textures, Shown { frame, resource });
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
         return S_OK;
     }
     #[cfg(windows)]
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
-        && let Some(host) = crate::host::host()
     {
         const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        show(texture, state, Shown { frame, resource: resource as usize });
-        crate::resource::host_transition(resource, state);
-        let _ = host;
+        let resources = plane_resources(planes, plane_parameters);
+        // Every plane's first resource that has a host resource, with the
+        // host state each is shown from and stays in.
+        let mut planes_shown: Vec<(This, &windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> =
+            Vec::with_capacity(resources.len());
+        for &resource in &resources {
+            if let Some(texture) = crate::resource::host_resource(resource) {
+                let state = crate::resource::host_transition(resource, COPY_SOURCE)
+                    .map_or(COPY_SOURCE, |(_, before)| before);
+                planes_shown.push((resource, texture, state));
+            }
+        }
+        if !planes_shown.is_empty() {
+            let shown = Shown { frame, resource: planes_shown[0].0 as usize };
+            let slice: Vec<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> =
+                planes_shown.iter().map(|(_, texture, state)| (*texture, *state)).collect();
+            show(&slice, shown);
+            for (resource, _, state) in &planes_shown {
+                crate::resource::host_transition(*resource, *state);
+            }
+        }
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
@@ -1050,15 +1080,19 @@ struct Shown {
     resource: usize,
 }
 
-/// Shows `texture`, in host state `state`, in our window.
+/// Shows the `planes` (each a host resource and the host state it is in and
+/// stays in), in our window, as the frame `what` names.
 #[cfg(windows)]
-fn show(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32, what: Shown) {
+fn show(planes: &[(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)], what: Shown) {
+    if planes.is_empty() {
+        return;
+    }
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present(texture, state, what.frame);
+    let shown = host.present(planes, what.frame);
     #[cfg(feature = "diagnostics")]
-    blinks(what.frame, what.resource as This, state, shown);
+    blinks(what.frame, what.resource as This, planes[0].1, shown);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (shown, what.resource);
 }

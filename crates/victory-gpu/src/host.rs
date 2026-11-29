@@ -1160,6 +1160,311 @@ mod tests {
             desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
         );
     }
+
+    /// The compositor blends a premultiplied-alpha overlay over the opaque
+    /// first plane instead of dropping it: blue (0,0,128,128) over red
+    /// (255,0,0,255) reads back (127,0,128,255).
+    #[cfg(windows)]
+    #[test]
+    fn the_compositor_blends_an_overlay_plane_over_the_first() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+        // With the debug layer installed, make the adapter on a debug factory
+        // so the info queue can say which call was wrong.
+        // SAFETY: plain DXGI factory and adapter queries.
+        let (factory, adapter) = unsafe {
+            match CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_DEBUG) {
+                Ok(f) => match f.EnumWarpAdapter::<IDXGIAdapter>() {
+                    Ok(a) => (Some(f), Some(a)),
+                    Err(_) => (None, super::warp_adapter().ok()),
+                },
+                Err(_) => (None, super::warp_adapter().ok()),
+            }
+        };
+        let Some(adapter) = adapter else { return };
+        // SAFETY: plain device, queue, list, resource and fence creation and
+        // use on the software adapter.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let device = device.unwrap();
+            if factory.is_some() {
+                if let Ok(q) = device.cast::<ID3D12InfoQueue>() {
+                    let _ = q.SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, true.into());
+                    let _ = q.SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, true.into());
+                }
+            }
+            let Ok(comp) = super::Compositor::new(&device, DXGI_FORMAT_R8G8B8A8_UNORM) else {
+                return;
+            };
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let texture_desc = |flags| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 2,
+                Height: 2,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: flags,
+                ..Default::default()
+            };
+            let make_texture = |flags, state| {
+                let mut r: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &texture_desc(flags),
+                        state,
+                        None,
+                        &mut r,
+                    )
+                    .unwrap();
+                r.unwrap()
+            };
+            let red = make_texture(D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let blue = make_texture(D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let target = make_texture(
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            // Upload both planes' 2x2 pixels.
+            let pixels = [
+                [255u8, 0, 0, 255], // plane 0: opaque red
+                [0, 0, 128, 128],   // plane 1: premultiplied blue
+            ];
+            let mut upload: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_UPLOAD,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 2048,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: D3D12_RESOURCE_FLAG_NONE,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut upload,
+                )
+                .unwrap();
+            let upload = upload.unwrap();
+            let mut mapped = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut mapped)).unwrap();
+            let mapped = mapped.cast::<u8>();
+            for (i, px) in pixels.iter().enumerate() {
+                std::ptr::copy_nonoverlapping(px.as_ptr(), mapped.add(i * 512), 4);
+            }
+            upload.Unmap(0, None);
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .unwrap();
+            for (texture, i) in [(&red, 0), (&blue, 1)] {
+                list.CopyTextureRegion(
+                    &D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    },
+                    0,
+                    0,
+                    0,
+                    &D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: (i * 512) as u64,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    Width: 2,
+                                    Height: 2,
+                                    Depth: 1,
+                                    RowPitch: 512,
+                                },
+                            },
+                        },
+                    },
+                    None,
+                );
+            }
+            let to_srv = |t: &ID3D12Resource| super::transition(
+                t,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            );
+            list.ResourceBarrier(&[to_srv(&red), to_srv(&blue)]);
+            // The compositor's own recording, against the target as the back buffer.
+            let rtv = comp.rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&target, None, rtv);
+            let srv_cpu = comp.srv_heap.GetCPUDescriptorHandleForHeapStart();
+            for (i, texture) in [&red, &blue].into_iter().enumerate() {
+                let mut handle = srv_cpu;
+                handle.ptr += i * comp.srv_stride as usize;
+                device.CreateShaderResourceView(
+                    texture,
+                    Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV {
+                                MipLevels: 1,
+                                ..Default::default()
+                            },
+                        },
+                    }),
+                    handle,
+                );
+            }
+            list.SetDescriptorHeaps(&[Some(comp.srv_heap.clone())]);
+            list.SetGraphicsRootSignature(&comp.root);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: 2.0,
+                Height: 2.0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 2, bottom: 2 }]);
+            list.OMSetRenderTargets(1, Some(std::ptr::from_ref(&rtv)), false, None);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            let srv_gpu = comp.srv_heap.GetGPUDescriptorHandleForHeapStart();
+            for (i, pso) in [&comp.opaque, &comp.overlay].into_iter().enumerate() {
+                let mut table = srv_gpu;
+                table.ptr += (i * comp.srv_stride as usize) as u64;
+                list.SetGraphicsRootDescriptorTable(0, table);
+                list.SetPipelineState(pso);
+                list.DrawInstanced(3, 1, 0, 0);
+            }
+            if let Err(e) = list.Close() {
+                if let Ok(q) = device.cast::<ID3D12InfoQueue>() {
+                    for i in 0..q.GetNumStoredMessages() {
+                        let mut len = 0usize;
+                        let _ = q.GetMessage(i, None, &mut len);
+                        let mut msg = D3D12_MESSAGE::default();
+                        if q.GetMessage(i, Some(&mut msg as *mut _ as *mut _), &mut len).is_ok() {
+                            let text = std::slice::from_raw_parts(msg.pDescription, msg.DescriptionByteLength);
+                            eprintln!("d3d12: {}", String::from_utf8_lossy(text));
+                        }
+                    }
+                }
+                panic!("the composite list would not close: {e:?}");
+            }
+            queue.ExecuteCommandLists(&[Some(list.into())]);
+            // Read the target back.
+            let mut readback: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_READBACK,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 1024,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: D3D12_RESOURCE_FLAG_NONE,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .unwrap();
+            let readback = readback.unwrap();
+            let allocator2: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list2: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator2, None)
+                .unwrap();
+            list2.ResourceBarrier(&[super::transition(
+                &target,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list2.CopyTextureRegion(
+                &D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: 2,
+                                Height: 2,
+                                Depth: 1,
+                                RowPitch: 512,
+                            },
+                        },
+                    },
+                },
+                0,
+                0,
+                0,
+                &D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&target),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                },
+                None,
+            );
+            list2.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list2.into())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            let Ok(event) = CreateEventW(None, false, false, None) else { return };
+            if fence.GetCompletedValue() < 1 {
+                fence.SetEventOnCompletion(1, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+            }
+            let mut mapped = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut mapped)).unwrap();
+            let px = std::slice::from_raw_parts(mapped.cast::<u8>(), 4);
+            eprintln!("composited pixel: {px:?}");
+            // Premultiplied blue over opaque red: (127, 0, 128, 255), give or take one.
+            assert!(
+                px[0] >= 126 && px[0] <= 128 && px[1] == 0 && px[2] >= 127 && px[2] <= 129 && px[3] == 255,
+                "the overlay was blended, not dropped or copied over: {px:?}"
+            );
+        }
+    }
 }
 
 /// The batches of clamped records in one scratch buffer
@@ -8657,10 +8962,169 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Composites several present planes into the back buffer; made on the
+    /// first multi-plane present, kept while the format is the swap chain's.
+    compositor: Option<Compositor>,
     hwnd: HWND,
     meter: Meter,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+}
+
+/// At most this many present planes are composited (the rest are dropped).
+const MAX_PLANES: u32 = 8;
+
+/// Composites several present planes into the back buffer: plane 0 opaque,
+/// the rest premultiplied-alpha overlays, each drawn as a fullscreen
+/// triangle. (Upstream Marvisak/VIctory PR #211: without this, a Series S
+/// title that presents a scene plane plus a UI plane shows a black screen.)
+struct Compositor {
+    format: DXGI_FORMAT,
+    root: ID3D12RootSignature,
+    opaque: ID3D12PipelineState,
+    overlay: ID3D12PipelineState,
+    rtv_heap: ID3D12DescriptorHeap,
+    srv_heap: ID3D12DescriptorHeap,
+    srv_stride: u32,
+}
+
+impl Compositor {
+    fn new(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Compositor> {
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::core::s;
+        const SOURCE: &str = r#"
+Texture2D tex : register(t0);
+SamplerState smp : register(s0);
+void vs(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD) {
+    uv = float2((id << 1) & 2, id & 2);
+    pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target {
+    return tex.Sample(smp, uv);
+}
+"#;
+        let vs = compile(SOURCE, s!("vs"), s!("vs_5_1"))?;
+        let ps = compile(SOURCE, s!("ps"), s!("ps_5_1"))?;
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        };
+        let parameter = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    pDescriptorRanges: &range,
+                    NumDescriptorRanges: 1,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxLOD: D3D12_FLOAT32_MAX,
+            ShaderRegister: 0,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
+        let root_desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 1,
+            pParameters: &parameter,
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        };
+        // SAFETY: the description points at live data through the call; the
+        // out pointers are ours.
+        unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+            let blob = blob.ok_or_else(windows::core::Error::empty)?;
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: b.as_ptr().cast(),
+                BytecodeLength: b.len(),
+            };
+            let blend = |on: bool| D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: on.into(),
+                SrcBlend: D3D12_BLEND_ONE,
+                DestBlend: if on { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ZERO },
+                BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ONE,
+                DestBlendAlpha: if on { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ZERO },
+                BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                ..Default::default()
+            };
+            let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
+            rtv_formats[0] = format;
+            let pso = |rt: D3D12_RENDER_TARGET_BLEND_DESC| D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: code(&vs),
+                PS: code(&ps),
+                BlendState: D3D12_BLEND_DESC {
+                    RenderTarget: {
+                        let mut r = [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8];
+                        r[0] = rt;
+                        r
+                    },
+                    ..Default::default()
+                },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    ..Default::default()
+                },
+                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: false.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: rtv_formats,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            let opaque: ID3D12PipelineState = device.CreateGraphicsPipelineState(&pso(blend(false)))?;
+            let overlay: ID3D12PipelineState = device.CreateGraphicsPipelineState(&pso(blend(true)))?;
+            let rtv_heap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                ..Default::default()
+            })?;
+            let srv_heap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: MAX_PLANES,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            })?;
+            let srv_stride = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            Ok(Compositor {
+                format,
+                root,
+                opaque,
+                overlay,
+                rtv_heap,
+                srv_heap,
+                srv_stride,
+            })
+        }
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -9052,17 +9516,29 @@ impl Meter {
 }
 
 impl Host {
-    /// Shows `texture`, which is in `state` (a host state) and stays in it,
-    /// as frame `frame` (saved if captures are on). `None` if nothing was
-    /// shown; else, in diagnostics builds, whether the frame was black.
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+    /// Shows the `planes` (each a host resource and the host state it is in
+    /// and stays in) as frame `frame` (saved if captures are on), compositing
+    /// them when there is more than one. `None` if nothing was shown; else,
+    /// in diagnostics builds, whether the frame was black.
+    pub(crate) fn present(&self, planes: &[(&ID3D12Resource, u32)], frame: u64) -> Option<bool> {
+        let Some(&(primary, _)) = planes.first() else {
+            return None;
+        };
         // SAFETY: a live resource.
-        let desc = unsafe { texture.GetDesc() };
+        let desc = unsafe { primary.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
         };
-        let (width, height) = (desc.Width as u32, desc.Height);
+        // The back buffer covers the largest plane; the primary plane's format.
+        let mut width = desc.Width as u32;
+        let mut height = desc.Height;
+        for &(texture, _) in &planes[1..] {
+            // SAFETY: a live resource.
+            let d = unsafe { texture.GetDesc() };
+            width = width.max(d.Width as u32);
+            height = height.max(d.Height);
+        }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -9100,8 +9576,20 @@ impl Host {
                 }
             }
         }
-        let state = D3D12_RESOURCE_STATES(state as i32);
-        // SAFETY: our swap chain, list and a live source texture.
+        // A multi-plane present needs the compositor, made for the swap
+        // chain's format (and again if the chain was made again in another).
+        if planes.len() > 1 && p.compositor.as_ref().is_none_or(|c| c.format != p.format) {
+            match Compositor::new(&self.device, p.format) {
+                Ok(c) => p.compositor = Some(c),
+                Err(e) => tracing::warn!(error = %e, "no compositor: the first present plane is shown alone"),
+            }
+        }
+        let comp = (planes.len() > 1).then(|| p.compositor.as_ref()).flatten();
+        if planes.len() > 1 {
+            tracing::info!(frame, planes = planes.len(), "compositing multiple present planes");
+        }
+        let state = D3D12_RESOURCE_STATES(planes[0].1 as i32);
+        // SAFETY: our swap chain, list and live source textures.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
@@ -9131,35 +9619,44 @@ impl Host {
             };
             copy.reset();
             let list = &copy.list;
-            list.ResourceBarrier(&[
-                transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                ),
-            ]);
-            list.CopyResource(&back, texture);
-            #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
-                .then(|| crate::capture::read_back(&self.device, list, texture))
-                .flatten();
-            #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
-            #[cfg(feature = "diagnostics")]
-            let watched = crate::popwatch::take(&self.device, list, texture);
-            #[cfg(feature = "diagnostics")]
-            p.panel.draw(self, copy, &back, (width, height), format);
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = frame;
-            list.ResourceBarrier(&[
-                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
-                transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                ),
-            ]);
+            // More than one plane: composite them (plane 0 opaque, the rest
+            // premultiplied-alpha overlays). A compositor that cannot be made
+            // falls back to showing the primary plane alone.
+            let composited = match comp {
+                Some(c) => self.composite(c, copy, &back, planes, width, height),
+                None => false,
+            };
+            if !composited {
+                list.ResourceBarrier(&[
+                    transition(primary, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ),
+                ]);
+                list.CopyResource(&back, primary);
+                #[cfg(feature = "diagnostics")]
+                let capture = crate::capture::wanted(frame)
+                    .then(|| crate::capture::read_back(&self.device, list, primary))
+                    .flatten();
+                #[cfg(feature = "diagnostics")]
+                let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, primary) };
+                #[cfg(feature = "diagnostics")]
+                let watched = crate::popwatch::take(&self.device, list, primary);
+                #[cfg(feature = "diagnostics")]
+                p.panel.draw(self, copy, &back, (width, height), format);
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = frame;
+                list.ResourceBarrier(&[
+                    transition(primary, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                    transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                    ),
+                ]);
+            }
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -9183,7 +9680,7 @@ impl Host {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             #[cfg(feature = "diagnostics")]
-            crate::replay::record::present(texture, state);
+            crate::replay::record::present(primary, state);
             let mut showing = crate::timeline::span("the host's Present");
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
@@ -9196,6 +9693,103 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// Records into `copy` the compositing of the `planes` into `back` (the
+    /// current back buffer, in `PRESENT`): plane 0 drawn opaque, the rest as
+    /// premultiplied-alpha overlays, each a fullscreen triangle over the
+    /// largest plane's extent. The planes are left in the states they came in.
+    fn composite(
+        &self,
+        comp: &Compositor,
+        copy: &HostList,
+        back: &ID3D12Resource,
+        planes: &[(&ID3D12Resource, u32)],
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let count = planes.len().min(MAX_PLANES as usize);
+        // SAFETY: our list, the compositor's heaps and live resources.
+        unsafe {
+            let list = &copy.list;
+            let mut descs = Vec::with_capacity(count);
+            let mut before = Vec::with_capacity(count + 1);
+            for &(texture, state) in &planes[..count] {
+                descs.push(texture.GetDesc());
+                before.push(transition(
+                    texture,
+                    D3D12_RESOURCE_STATES(state as i32),
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                ));
+            }
+            before.push(transition(
+                back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            ));
+            list.ResourceBarrier(&before);
+            let rtv = comp.rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            self.device.CreateRenderTargetView(back, None, rtv);
+            let srv_cpu = comp.srv_heap.GetCPUDescriptorHandleForHeapStart();
+            for (i, (&(texture, _), d)) in planes[..count].iter().zip(&descs).enumerate() {
+                let mut handle = srv_cpu;
+                handle.ptr += i * comp.srv_stride as usize;
+                let format = swap_format(d.Format).unwrap_or(d.Format);
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MipLevels: d.MipLevels as u32,
+                            ..Default::default()
+                        },
+                    },
+                };
+                self.device.CreateShaderResourceView(texture, Some(&srv), handle);
+            }
+            list.SetDescriptorHeaps(&[Some(comp.srv_heap.clone())]);
+            list.SetGraphicsRootSignature(&comp.root);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            }]);
+            list.OMSetRenderTargets(1, Some(std::ptr::from_ref(&rtv)), false, None);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            let srv_gpu = comp.srv_heap.GetGPUDescriptorHandleForHeapStart();
+            for i in 0..count {
+                let mut table = srv_gpu;
+                table.ptr += (i * comp.srv_stride as usize) as u64;
+                list.SetGraphicsRootDescriptorTable(0, table);
+                list.SetPipelineState(if i == 0 { &comp.opaque } else { &comp.overlay });
+                list.DrawInstanced(3, 1, 0, 0);
+            }
+            let mut after = Vec::with_capacity(count + 1);
+            for &(texture, state) in &planes[..count] {
+                after.push(transition(
+                    texture,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATES(state as i32),
+                ));
+            }
+            after.push(transition(
+                back,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PRESENT,
+            ));
+            list.ResourceBarrier(&after);
+        }
+        true
     }
 
     fn presenter(
@@ -9239,6 +9833,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                compositor: None,
                 hwnd,
                 meter: Meter::new(),
                 #[cfg(feature = "diagnostics")]
