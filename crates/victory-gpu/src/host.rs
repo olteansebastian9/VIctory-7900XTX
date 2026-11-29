@@ -1031,6 +1031,23 @@ mod tests {
         assert_eq!(super::list_number(""), None);
     }
 
+    /// The refresh prefetch batch is handed over whole when it is full (64
+    /// ranges), and kept while it is not: one PrefetchVirtualMemory call
+    /// per batch, not per refresh.
+    #[test]
+    fn a_prefetch_batch_is_taken_when_full_and_not_before() {
+        let mut batch = Vec::new();
+        for i in 0..63u64 {
+            assert!(super::prefetch_push(&mut batch, i, 64).is_none(), "range {i}");
+        }
+        let full = super::prefetch_push(&mut batch, 63, 64).expect("the 64th range fills the batch");
+        assert_eq!(full.len(), 64);
+        assert_eq!(full[63], (63, 64));
+        assert!(batch.is_empty(), "the batch went");
+        assert!(super::prefetch_push(&mut batch, 64, 64).is_none());
+        assert_eq!(batch, [(64, 64)]);
+    }
+
     /// What is there of a range some of whose pages are not: those bytes,
     /// counted, and zeros for the rest, whatever the buffer held.
     #[test]
@@ -2219,6 +2236,14 @@ enum Step {
     Placed(place::Placed),
 }
 
+/// Adds `(address, len)` to the refresh prefetch batch, returning the batch
+/// to prefetch when it is full: 64 ranges, one PrefetchVirtualMemory call
+/// per batch, not per refresh (a frame has some 20,000 of them).
+fn prefetch_push(batch: &mut Vec<(u64, u64)>, address: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+    batch.push((address, len));
+    (batch.len() >= 64).then(|| std::mem::take(batch))
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2226,6 +2251,9 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Title ranges (address, bytes) the refresh copies will read at
+    /// submission, prefetched in batches while they are deferred.
+    prefetch: Vec<(u64, u64)>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -6243,6 +6271,7 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.flush_prefetch();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -6277,9 +6306,18 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        let steps: Vec<Step> = found
+            .into_iter()
+            .map(|(shadow, from, to)| {
+                if !shadow.in_place() {
+                    if let Some(ranges) = prefetch_push(&mut deferred.prefetch, from as u64, (to - from) as u64) {
+                        crate::shadow::prefault_ranges(&ranges);
+                    }
+                }
+                Step::Refresh(shadow, from as usize, (to - from) as usize)
+            })
+            .collect();
+        deferred.copies.splice(at..at, steps);
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -6863,12 +6901,37 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
+        let full = {
+            let mut deferred = self.deferred();
+            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+            if deferred.refreshed.insert(key) {
+                deferred
+                    .copies
+                    .push(Step::Refresh(shadow.clone(), address, len));
+                // The copy reads these title pages when the list is
+                // submitted; prefetch them now, while the list is still
+                // being recorded, so the read does not fault them in one
+                // page at a time. In batches, not per refresh.
+                if shadow.in_place() {
+                    None
+                } else {
+                    prefetch_push(&mut deferred.prefetch, address as u64, len as u64)
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(ranges) = full {
+            crate::shadow::prefault_ranges(&ranges);
+        }
+    }
+
+    /// Prefetches what is left of the refresh prefetch batch; the rest went
+    /// while the list was recorded.
+    fn flush_prefetch(&self) {
+        let ranges = std::mem::take(&mut self.deferred().prefetch);
+        if !ranges.is_empty() {
+            crate::shadow::prefault_ranges(&ranges);
         }
     }
 
@@ -7248,6 +7311,9 @@ impl HostList {
     /// `taken` names (by their place) are left out: they are done on the
     /// card ([`card_steps`]).
     fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: impl Fn(usize) -> bool) {
+        // The refreshes' copies read these title pages; the last of the
+        // batch is prefetched now (the rest went while the list recorded).
+        self.flush_prefetch();
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a

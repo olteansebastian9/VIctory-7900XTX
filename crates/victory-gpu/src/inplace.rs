@@ -103,12 +103,14 @@ fn most() -> u64 {
     *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(8192) << 20)
 }
 
-/// In place now: windows and their bytes, title buffers and their bytes;
-/// then, since the start: asks turned down because the memory is view
-/// memory that is not one run of a section or not private memory
-/// committed whole, because the host refused, because of [`most`]; and
-/// what was let go because its memory changed.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// In place now: windows and their bytes, title buffers and their bytes
+/// (0-3); then, since the start, asks turned down, each for its own
+/// reason: 4 view memory that is not one run of a section (holes,
+/// scattered pages), 8 the memory not there committed whole, 9 a title
+/// buffer kept copied for the late waits on, 10 the level off, 5 the host
+/// refused, 6 over [`most`]; and 7 what was let go because its memory
+/// changed.
+static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -187,7 +189,8 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             Some(placed)
         }
         Err(None) => {
-            STATS[4].fetch_add(1, Ordering::Relaxed);
+            // The pages are not there committed whole (or over MOST_VIEW).
+            STATS[8].fetch_add(1, Ordering::Relaxed);
             None
         }
         Err(Some(e)) => {
@@ -207,6 +210,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// copy, as before).
 fn opening(start: u64, len: u64, window: bool) -> Option<bool> {
     if level() < if window { 1 } else { 2 } {
+        STATS[10].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     // View memory: known from the runtime without asking Windows.
@@ -224,6 +228,8 @@ fn opening(start: u64, len: u64, window: bool) -> Option<bool> {
     // writes are known only by the ranges copies declare, so buffers stay
     // copied; windows carry no such assumption and may be placed either way.
     if !window && crate::host::late() {
+        // Counted apart: a buffer, not a window, kept copied for the waits.
+        STATS[9].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     // Other view memory (holes, scattered pages) cannot be one heap.
@@ -354,13 +360,17 @@ fn say() {
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} not one run of a section or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory not one run of a section, \
+         {} not there committed whole, {} buffers kept copied for the late waits, {} with the level off, {} refused by the host, {} over VICTORY_INPLACE_MB; \
+         {} let go because their memory changed",
         s[0],
         s[1] >> 20,
         s[2],
         s[3] >> 20,
         s[4],
+        s[8],
+        s[9],
+        s[10],
         s[5],
         s[6],
         s[7]

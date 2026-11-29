@@ -5505,6 +5505,42 @@ fn prefault_many(ranges: &[(u64, u64)], cap: Option<u64>) {
     }
 }
 
+/// Refreshes' title pages prefetched since the start: batches, bytes.
+pub(crate) static PREFETCH: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `VICTORY_REFRESH_PREFAULT=1` (off by default): refreshes prefetch the
+/// title pages their submission-time copy will read, batched while the list
+/// is still being recorded (a frame has some 20,000 refreshes, one
+/// PrefetchVirtualMemory call per batch of 64), so the copy does not fault
+/// them in one page at a time (page file under memory pressure). At most
+/// `VICTORY_PREFAULT_MB` (default 4096, 0 off) bytes per batch. Reads into
+/// standby only; commits nothing. Off by default: in verify-run7 (first run
+/// with it on) the cutscene spike's frame 1466 ran past the title's ~30 s
+/// watchdog and trapped, so it is measured with `=1`, not assumed safe.
+pub(crate) fn prefault_ranges(ranges: &[(u64, u64)]) {
+    use std::sync::atomic::Ordering;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_PREFAULT").is_some_and(|v| v == "1")) || ranges.is_empty() {
+        return;
+    }
+    prefault_many(ranges, Some(prefault_cap()));
+    let bytes = ranges.iter().map(|&(_, len)| len).fold(0u64, u64::saturating_add);
+    PREFETCH[0].fetch_add(1, Ordering::Relaxed);
+    PREFETCH[1].fetch_add(bytes, Ordering::Relaxed);
+    // Said every ten seconds, with the rest of what the port holds.
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now >= last + 10_000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(
+            "refresh prefetch: {} batches, {} MB of title pages prefetched since the start",
+            PREFETCH[0].load(Ordering::Relaxed),
+            PREFETCH[1].load(Ordering::Relaxed) >> 20
+        );
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
